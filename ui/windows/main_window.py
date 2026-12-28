@@ -845,17 +845,47 @@ class MainWindow(QMainWindow):
         dialog = PlaylistManagerDialog(self)
         dialog.set_playlist_validator(self.playlist_controller.validate_playlist_reference_detailed)
         dialog.set_playlist_tester(self.playlist_controller.test_playlist_reference)
+        dialog.set_source_counter(self.playlist_controller.source_data_counts)
+        dialog.set_playlist_saver(self._save_playlists_from_dialog)
         dialog.set_playlists(self.playlist_controller.get_saved_playlists())
         dialog.set_active_playlist(self._active_playlist_path)
-        dialog.playlist_selected.connect(self._on_playlist_selected_from_manager)
-        if dialog.exec():
-            self._save_playlists_from_dialog(dialog.get_playlists())
+        chosen: list[PlaylistReference] = []
+        dialog.playlist_selected.connect(chosen.append)
+        before = self._active_xtream_source()
+        dialog.exec()
+        if chosen:
+            self._on_playlist_selected_from_manager(chosen[0])
+            return
+        after = self._active_xtream_source()
+        if before and after and before.normalized_xtream() != after.normalized_xtream():
+            # The loaded channels still hold the old account's addresses.
+            self._on_playlist_selected_from_manager(after)
 
-    def _save_playlists_from_dialog(self, playlists: list[PlaylistReference]) -> None:
-        self.playlist_controller.import_playlists(
+    def _active_xtream_source(self) -> PlaylistReference | None:
+        try:
+            reference = self.playlist_controller.get_saved_playlist_by_identity(self._active_playlist_path)
+        except RepositoryError:
+            return None
+        return reference if reference and reference.source_type == PlaylistSourceType.XTREAM else None
+
+    def _save_playlists_from_dialog(
+        self,
+        playlists: list[PlaylistReference],
+        previous_identities: dict[str, str],
+    ) -> bool:
+        active = self.playlist_controller.import_playlists(
             playlists,
             active_playlist_path=self._active_playlist_path,
+            previous_identities=previous_identities,
         )
+        if active is None:
+            return False
+        self._active_playlist_path = active
+        # Saving may have moved or deleted data and settings behind the caches.
+        self.settings_controller.reload()
+        self._refresh_favorites()
+        self._refresh_recent_channels()
+        return True
 
     def _on_playlist_selected_from_manager(self, reference: PlaylistReference) -> None:
         self._clear_pending_channel()

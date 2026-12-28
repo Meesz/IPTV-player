@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import threading
 from collections.abc import Callable, Sequence
@@ -28,9 +29,33 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from core.errors import ValidationError
 from core.models import PlaylistReference, PlaylistSourceType
+from core.redaction import redact_text, redact_url
 from ui.controllers.background_tasks import BackgroundTask, create_background_task
 from ui.dialogs.xtream_source_dialog import XtreamSourceDialog
+
+logger = logging.getLogger(__name__)
+
+# The entry as it was when the dialog opened; None for entries added since.
+_ORIGINAL_ROLE = Qt.ItemDataRole.UserRole + 1
+
+SAVE_FAILED_MESSAGE = "Your changes could not be saved. Check free disk space, then close this window to try again."
+
+Saver = Callable[[list[PlaylistReference], dict[str, str]], bool]
+
+
+def _connection(reference: PlaylistReference) -> tuple[str, str]:
+    """What the entry points at, including the password that is not part of its identity."""
+    password = reference.normalized_xtream().password if reference.source_type == PlaylistSourceType.XTREAM else ""
+    return reference.source_identity, password
+
+
+def _shown_source(reference: PlaylistReference) -> str:
+    """The source as it may be shown on screen: no password or token."""
+    if reference.source_type == PlaylistSourceType.URL:
+        return redact_url(reference.normalized_url())
+    return reference.source_summary()
 
 
 class _DetailValue(QLabel):
@@ -65,7 +90,11 @@ class _DetailValue(QLabel):
 
 
 class PlaylistManagerDialog(QDialog):
-    """Dialog for adding, editing, and selecting playlist references."""
+    """Dialog for adding, editing, and selecting playlist references.
+
+    Changes are saved once, when the dialog closes by any route, so that each entry's identity at
+    opening time can be mapped straight to its final one. A failed save keeps the dialog open.
+    """
 
     playlist_selected = pyqtSignal(object)
 
@@ -86,6 +115,10 @@ class PlaylistManagerDialog(QDialog):
         self._tester_identity: str | None = None
         self._tester_cancel: threading.Event | None = None
         self._validation_messages: dict[str, tuple[str, str]] = {}
+        self._saver: Saver | None = None
+        self._source_counter: Callable[[PlaylistReference], tuple[int, int] | None] | None = None
+        self._opened: list[PlaylistReference] = []
+        self._load_choice: PlaylistReference | None = None
         self._init_ui()
 
     def paintEvent(self, event) -> None:
@@ -105,7 +138,10 @@ class PlaylistManagerDialog(QDialog):
         title.setObjectName("dialog_title")
         root_layout.addWidget(title)
 
-        subtitle = QLabel("Saved sources for live TV. Pick one to load it into the player.")
+        subtitle = QLabel(
+            "Saved sources for live TV. Pick one to load it into the player. Changes are saved when you close."
+        )
+        subtitle.setWordWrap(True)
         subtitle.setObjectName("dialog_subtitle")
         root_layout.addWidget(subtitle)
 
@@ -130,7 +166,8 @@ class PlaylistManagerDialog(QDialog):
         self.playlist_list = QListWidget()
         self.playlist_list.setObjectName("playlist_list")
         self.playlist_list.itemSelectionChanged.connect(self._selection_changed)
-        self.playlist_list.itemDoubleClicked.connect(self._edit_playlist)
+        # Enter reaches the default button, which is Load Playlist.
+        self.playlist_list.itemDoubleClicked.connect(lambda _item: self._select_playlist())
         self.playlist_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.playlist_list.customContextMenuRequested.connect(self._show_context_menu)
         list_layout.addWidget(self.playlist_list, stretch=1)
@@ -259,16 +296,30 @@ class PlaylistManagerDialog(QDialog):
             self._add_playlist_entry(url.strip(), is_url=True)
 
     def _add_playlist_xtream(self) -> None:
-        dialog = XtreamSourceDialog(self)
+        dialog = XtreamSourceDialog(self, check=self._check_xtream)
         if dialog.exec():
-            playlist = self._validated_playlist(dialog.to_reference())
-            if not playlist or self._has_duplicate(playlist):
-                return
-            self._add_playlist_item(playlist)
+            self._add_playlist_item(dialog.checked_reference())
             self._set_feedback(
                 "ready",
                 "Xtream source added to the library. Use Test Source to verify the credentials.",
             )
+
+    def _check_xtream(
+        self,
+        playlist: PlaylistReference,
+        item: QListWidgetItem | None = None,
+    ) -> tuple[PlaylistReference | None, str]:
+        """Check the Xtream form's entry while it is still open, so that nothing typed is lost."""
+        try:
+            checked: PlaylistReference | None = playlist
+            if self._playlist_validator is not None:
+                checked, error = self._playlist_validator(playlist)
+                if checked is None:
+                    return None, redact_text(error)
+            conflict = self._conflict(checked, item) if checked else ""
+        except ValidationError as exc:
+            return None, redact_text(str(exc))
+        return (None, conflict) if conflict else (checked, "")
 
     def _add_playlist_entry(self, path: str, is_url: bool = False) -> None:
         default_name = os.path.basename(path) if not is_url else "URL Playlist"
@@ -295,30 +346,66 @@ class PlaylistManagerDialog(QDialog):
         self._add_playlist_item(playlist)
         self._set_feedback("ready", "Playlist added to the library. Use Test Source to verify it.")
 
-    def _add_playlist_item(self, playlist: PlaylistReference) -> None:
+    def _add_playlist_item(self, playlist: PlaylistReference, original: PlaylistReference | None = None) -> None:
         item = QListWidgetItem(self._item_title(playlist))
         item.setData(Qt.ItemDataRole.UserRole, playlist)
+        item.setData(_ORIGINAL_ROLE, original)
         self.playlist_list.addItem(item)
 
+    def _items(self) -> list[QListWidgetItem]:
+        items = (self.playlist_list.item(index) for index in range(self.playlist_list.count()))
+        return [item for item in items if item is not None]
+
+    def _deleted_identities(self, items: list[QListWidgetItem]) -> set[str]:
+        """Sources whose saved data a save would delete if ``items`` were the whole library."""
+        kept = {item.data(Qt.ItemDataRole.UserRole).source_identity for item in items}
+        originals = (item.data(_ORIGINAL_ROLE) for item in items)
+        kept.update(original.source_identity for original in originals if original is not None)
+        return {reference.source_identity for reference in self._opened} - kept
+
+    def _removal_question(self, item: QListWidgetItem) -> str:
+        playlist = item.data(Qt.ItemDataRole.UserRole)
+        question = f"Remove '{playlist.name}' ({_shown_source(playlist)}) from the library?"
+        items = self._items()
+        remaining = [other for other in items if other is not item]
+        doomed = self._deleted_identities(remaining) - self._deleted_identities(items)
+        if not doomed or self._source_counter is None:
+            return question
+        counts = [self._source_counter(ref) for ref in self._opened if ref.source_identity in doomed]
+        known = [count for count in counts if count is not None]
+        numbers = "They could not be counted."
+        if len(known) == len(counts):
+            favorites, history = (sum(column) for column in zip(*known, strict=True))
+            numbers = f"Favorites: {favorites}. History entries: {history}."
+        return (
+            f"{question}\n\nIts saved favorites and history are deleted too, when you close the Playlist Manager.\n"
+            f"{numbers}"
+        )
+
     def _remove_playlist(self) -> None:
-        current_item = self.playlist_list.currentItem()
-        if not current_item:
+        item = self.playlist_list.currentItem()
+        if not item:
             return
-        playlist = current_item.data(Qt.ItemDataRole.UserRole)
-        if isinstance(playlist, PlaylistReference) and playlist.source_identity == self._active_playlist_path:
-            self._show_warning("The active playlist cannot be removed.")
+        if self._is_active(item):
+            self._show_warning("The active playlist cannot be removed. Load another playlist first.")
             return
         confirm = QMessageBox.question(
             self,
             "Confirm Removal",
-            f"Remove '{playlist.name if isinstance(playlist, PlaylistReference) else current_item.text()}' "
-            "from the library?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            self._removal_question(item),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
         )
-        if confirm == QMessageBox.StandardButton.Yes:
-            self.playlist_list.takeItem(self.playlist_list.row(current_item))
-            self._set_feedback("warning", "Playlist removed from the library.")
-            self._set_details(None)
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+        self._cancel_playlist_test()
+        self.playlist_list.takeItem(self.playlist_list.row(item))
+        self._set_feedback("warning", "Playlist removed. The change is saved when you close this window.")
+        self._selection_changed()
+
+    def _is_active(self, item: QListWidgetItem) -> bool:
+        references = (item.data(Qt.ItemDataRole.UserRole), item.data(_ORIGINAL_ROLE))
+        return any(ref is not None and ref.source_identity == self._active_playlist_path for ref in references)
 
     def _select_playlist(self) -> None:
         current_item = self.playlist_list.currentItem()
@@ -327,10 +414,10 @@ class PlaylistManagerDialog(QDialog):
         playlist = current_item.data(Qt.ItemDataRole.UserRole)
         if not isinstance(playlist, PlaylistReference):
             return
-        self.playlist_selected.emit(playlist)
+        self._load_choice = playlist
         self.accept()
 
-    def _edit_playlist(self) -> None:  # noqa: PLR0911, PLR0912  (validation branches; pre-existing)
+    def _edit_playlist(self) -> None:
         current_item = self.playlist_list.currentItem()
         if not current_item:
             return
@@ -338,36 +425,15 @@ class PlaylistManagerDialog(QDialog):
         data = current_item.data(Qt.ItemDataRole.UserRole)
         if not isinstance(data, PlaylistReference):
             return
-        name, ok = QInputDialog.getText(self, "Edit Playlist Name", "Enter new name:", text=data.name)
-        if not ok or not name:
-            return
 
         if data.source_type == PlaylistSourceType.XTREAM:
-            xtream_reference = PlaylistReference(
-                name=name.strip(),
-                path="",
-                source_type=PlaylistSourceType.XTREAM,
-                xtream=data.xtream,
-                channel_count=data.channel_count,
-                last_loaded_at=data.last_loaded_at,
-                last_status=data.last_status,
-                last_error=data.last_error,
-            )
-            dialog = XtreamSourceDialog(self, xtream_reference)
-            if not dialog.exec():
-                return
-            playlist = self._validated_playlist(dialog.to_reference())
-            if not playlist:
-                return
-            if data.source_identity == self._active_playlist_path and playlist.identity_key() != data.identity_key():
-                self._show_warning("The active playlist source cannot be changed while it is active.")
-                return
-            if self._has_duplicate(playlist, ignore_item=current_item):
-                return
-            current_item.setData(Qt.ItemDataRole.UserRole, playlist)
-            current_item.setText(self._item_title(playlist))
-            self._set_feedback("ready", "Playlist updated.")
-            self._set_details(playlist)
+            dialog = XtreamSourceDialog(self, data, check=lambda ref: self._check_xtream(ref, current_item))
+            if dialog.exec():
+                self._apply_edit(current_item, dialog.checked_reference())
+            return
+
+        name, ok = QInputDialog.getText(self, "Edit Playlist Name", "Enter new name:", text=data.name)
+        if not ok or not name:
             return
 
         path = data.path
@@ -381,9 +447,6 @@ class PlaylistManagerDialog(QDialog):
             )
             if not ok or not new_path:
                 return
-            if data.source_identity == self._active_playlist_path and new_path.strip() != data.path:
-                self._show_warning("The active playlist source cannot be changed while it is active.")
-                return
             path = new_path.strip()
         else:
             new_path, _ = QFileDialog.getOpenFileName(
@@ -393,29 +456,35 @@ class PlaylistManagerDialog(QDialog):
                 "M3U Files (*.m3u *.m3u8)",
             )
             if new_path:
-                if data.source_identity == self._active_playlist_path and new_path != data.path:
-                    self._show_warning("The active playlist source cannot be changed while it is active.")
-                    return
                 path = new_path
 
-        playlist = self._validated_playlist(
-            PlaylistReference(
-                name=name.strip(),
-                path=path,
-                source_type=PlaylistSourceType.URL if is_url else PlaylistSourceType.FILE,
-                channel_count=data.channel_count,
-                last_loaded_at=data.last_loaded_at,
-                last_status=data.last_status,
-                last_error=data.last_error,
-            )
-        )
-        if not playlist:
+        # Read again: a test may have finished while the boxes above were open.
+        current = current_item.data(Qt.ItemDataRole.UserRole)
+        playlist = self._validated_playlist(replace(current, name=name.strip(), path=path))
+        if not playlist or self._has_duplicate(playlist, ignore_item=current_item):
             return
-        if self._has_duplicate(playlist, ignore_item=current_item):
-            return
+        self._apply_edit(current_item, playlist)
 
-        current_item.setData(Qt.ItemDataRole.UserRole, playlist)
-        current_item.setText(self._item_title(playlist))
+    def _apply_edit(self, item: QListWidgetItem, playlist: PlaylistReference) -> None:
+        before = item.data(Qt.ItemDataRole.UserRole)
+        original = item.data(_ORIGINAL_ROLE)
+        metadata = before
+        if _connection(playlist) != _connection(before):
+            self._cancel_playlist_test()
+            for reference in (before, playlist):
+                self._validation_messages.pop(reference.source_identity, None)
+            # Count, date and status describe the old source, unless the edit was undone.
+            unchanged = original is not None and _connection(playlist) == _connection(original)
+            metadata = original if unchanged else PlaylistReference(name="")
+        playlist = replace(
+            playlist,
+            channel_count=metadata.channel_count,
+            last_loaded_at=metadata.last_loaded_at,
+            last_status=metadata.last_status,
+            last_error=metadata.last_error,
+        )
+        item.setData(Qt.ItemDataRole.UserRole, playlist)
+        item.setText(self._item_title(playlist))
         self._set_feedback("ready", "Playlist updated.")
         self._set_details(playlist)
 
@@ -423,11 +492,13 @@ class PlaylistManagerDialog(QDialog):
         item = self.playlist_list.itemAt(position)
         if not item:
             return
-        menu = QMenu()
+        self.playlist_list.setCurrentItem(item)
+        menu = QMenu(self)
         edit_action = menu.addAction("Edit")
         test_action = menu.addAction("Test Source")
         remove_action = menu.addAction("Remove")
         action = menu.exec(self.playlist_list.mapToGlobal(position))
+        menu.deleteLater()
         if action == edit_action:
             self._edit_playlist()
         elif action == test_action:
@@ -459,8 +530,9 @@ class PlaylistManagerDialog(QDialog):
 
     def set_playlists(self, playlists: Sequence[PlaylistReference]) -> None:
         self.playlist_list.clear()
+        self._opened = list(playlists)
         for playlist in playlists:
-            self._add_playlist_item(playlist)
+            self._add_playlist_item(playlist, original=playlist)
         if self.playlist_list.count():
             self.playlist_list.setCurrentRow(0)
 
@@ -485,6 +557,54 @@ class PlaylistManagerDialog(QDialog):
     ) -> None:
         self._playlist_tester = tester
 
+    def set_playlist_saver(self, saver: Saver) -> None:
+        """``saver`` gets the library and the old-to-new identities of edits; False means not saved."""
+        self._saver = saver
+
+    def set_source_counter(self, counter: Callable[[PlaylistReference], tuple[int, int] | None]) -> None:
+        self._source_counter = counter
+
+    def previous_identities(self) -> dict[str, str]:
+        """Identity each edited entry had when the dialog opened, mapped to the one it has now."""
+        pairs = (
+            (item.data(_ORIGINAL_ROLE), item.data(Qt.ItemDataRole.UserRole).source_identity) for item in self._items()
+        )
+        return {
+            original.source_identity: identity
+            for original, identity in pairs
+            if original is not None and original.source_identity != identity
+        }
+
+    def _save_changes(self) -> bool:
+        """Save what differs from the opened library; True if nothing is left unsaved."""
+        if self._saver is None:
+            return True
+        playlists, previous = self.get_playlists(), self.previous_identities()
+        if not previous and playlists == self._opened:
+            return True
+        try:
+            saved = self._saver(playlists, previous)
+        except Exception as exc:
+            # The message may echo a source address, so only the type is logged.
+            logger.warning("Saving the playlist library failed: %s", type(exc).__name__)
+            saved = False
+        if saved:
+            self._opened = playlists
+            for item in self._items():
+                item.setData(_ORIGINAL_ROLE, item.data(Qt.ItemDataRole.UserRole))
+        return saved
+
+    def _confirm_discard(self) -> bool:
+        choice = QMessageBox.question(
+            self,
+            "Changes Not Saved",
+            "Your changes could not be saved, so the library was not changed.\n\n"
+            "Cancel keeps your changes here so you can try again. Discard closes and loses them.",
+            QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        return choice == QMessageBox.StandardButton.Discard
+
     def _validated_playlist(self, playlist: PlaylistReference) -> PlaylistReference | None:
         if self._playlist_validator is None:
             return playlist
@@ -499,18 +619,22 @@ class PlaylistManagerDialog(QDialog):
         *,
         ignore_item: QListWidgetItem | None = None,
     ) -> bool:
-        for index in range(self.playlist_list.count()):
-            item = self.playlist_list.item(index)
-            assert item is not None  # index is within count()
-            if item is ignore_item:
-                continue
+        conflict = self._conflict(playlist, ignore_item)
+        if conflict:
+            self._show_warning(conflict)
+        return bool(conflict)
+
+    def _conflict(self, playlist: PlaylistReference, edited: QListWidgetItem | None) -> str:
+        """Why ``playlist`` cannot replace ``edited`` (or be added), or ""."""
+        if edited is not None and self._is_active(edited):
+            current = edited.data(Qt.ItemDataRole.UserRole)
+            if playlist.identity_key() != current.identity_key():
+                return "This playlist is in use, so its source cannot be changed. Load another playlist first."
+        for item in self._items():
             data = item.data(Qt.ItemDataRole.UserRole)
-            if not isinstance(data, PlaylistReference):
-                continue
-            if data.identity_key() == playlist.identity_key():
-                self._show_warning("That playlist is already in the library.")
-                return True
-        return False
+            if item is not edited and data.identity_key() == playlist.identity_key():
+                return "That playlist is already in the library."
+        return ""
 
     def _test_selected_playlist(self) -> None:
         if self._playlist_tester is None:
@@ -566,8 +690,17 @@ class PlaylistManagerDialog(QDialog):
         self.test_button.setEnabled(bool(self.playlist_list.selectedItems()))
 
     def done(self, result: int) -> None:
+        # Every way of closing ends here: buttons, Esc, the window's close button and Load.
         self._cancel_playlist_test()
+        choice, self._load_choice = self._load_choice, None
+        if not self._save_changes():
+            self._set_feedback("error", SAVE_FAILED_MESSAGE)
+            if not self._confirm_discard():
+                return
+            result, choice = QDialog.DialogCode.Rejected, None
         super().done(result)
+        if choice is not None:
+            self.playlist_selected.emit(choice)
 
     def _on_test_progress(self, task_id: int, message: str) -> None:
         if self._tester_worker is None or task_id != self._tester_task_id:
@@ -650,7 +783,7 @@ class PlaylistManagerDialog(QDialog):
         return f"{playlist.name}  ·  {source_kind}{suffix}"
 
     def _set_feedback(self, tone: str, message: str) -> None:
-        self.feedback_label.setText(message)
+        self.feedback_label.setText(redact_text(message))
         self.feedback_label.setProperty("stateTone", tone)
         style = self.feedback_label.style()
         assert style is not None  # a constructed widget always has a style
@@ -680,7 +813,7 @@ class PlaylistManagerDialog(QDialog):
             PlaylistSourceType.XTREAM: "Xtream Codes",
         }
         self.detail_source.setText(source_map.get(playlist.source_type, "Unknown"))
-        self.detail_path.setText(playlist.source_summary())
+        self.detail_path.setText(_shown_source(playlist))
         self.detail_channels.setText(str(playlist.channel_count) if playlist.channel_count else "Unknown")
         self.detail_loaded.setText(playlist.last_loaded_at or "Never loaded")
         status = playlist.last_status or "Not validated yet"
@@ -692,4 +825,4 @@ class PlaylistManagerDialog(QDialog):
             playlist.source_identity,
             ("pending", "Use Test Source to verify reachability and parsing."),
         )
-        self.detail_validation.setText(validation_message)
+        self.detail_validation.setText(redact_text(validation_message))

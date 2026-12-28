@@ -171,13 +171,13 @@ class PlaylistController(QObject):
             self.error_occurred.emit(str(exc))
             return None
 
-    def source_data_counts(self, reference: PlaylistReference) -> tuple[int, int]:
-        """Return ``(favorites, history entries)`` saved for a source; zeros if they cannot be read."""
+    def source_data_counts(self, reference: PlaylistReference) -> tuple[int, int] | None:
+        """Return ``(favorites, history entries)`` saved for a source, or None if they cannot be read."""
         try:
             return self.service.source_data_counts(reference)
         except (ValidationError, RepositoryError) as exc:
             logger.warning("Could not count the saved data of a source: %s", type(exc).__name__)
-            return 0, 0
+            return None
 
     def validate_playlist_reference(self, reference: PlaylistReference) -> PlaylistReference | None:
         validated, error = self.validate_playlist_reference_detailed(reference)
