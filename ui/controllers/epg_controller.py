@@ -1,8 +1,8 @@
-from PyQt6.QtCore import QObject, QThreadPool, pyqtSignal
+from PyQt6.QtCore import QObject, pyqtSignal
 
 from core.models import ParseWarning, Program, XtreamCredentials
 from core.services.epg_service import EPGService
-from ui.controllers.background_tasks import BackgroundTask, create_background_task
+from ui.controllers.background_tasks import BackgroundTask, create_background_task, create_task_pool
 
 
 class EPGController(QObject):
@@ -12,11 +12,12 @@ class EPGController(QObject):
     loading_progress = pyqtSignal(str)
     loading_cancelled = pyqtSignal()
     loading_finished = pyqtSignal()
+    stale_load_finished = pyqtSignal()  # a cancelled load ended; it may still have replaced the guide
 
     def __init__(self, service: EPGService):
         super().__init__()
         self.service = service
-        self._thread_pool = QThreadPool.globalInstance() or QThreadPool()
+        self._thread_pool = create_task_pool()
         self._active_task_id: int | None = None
         self._task_sequence = 0
         self._cancelled_task_ids: set[int] = set()
@@ -34,12 +35,21 @@ class EPGController(QObject):
 
     def load_epg_xtream(self, credentials: XtreamCredentials, source_identity: str) -> bool:
         """Load the provider's xmltv.php guide without remembering the credentialed URL."""
+        return self.load_epg_provider(credentials.epg_url(), source_identity)
+
+    def load_epg_provider(self, url: str, source_identity: str) -> bool:
+        """Load the guide a source itself offers; it is remembered by that source, not by its address."""
         return self._start_load(
             self.service.load_epg_from_url,
-            credentials.epg_url(),
+            url,
             is_url=True,
             xtream_identity=source_identity,
+            source_identity=source_identity,
         )
+
+    @property
+    def is_loading(self) -> bool:
+        return self._active_task_id is not None
 
     def get_current_program(self, channel_id: str) -> Program | None:
         if not channel_id:
@@ -50,6 +60,9 @@ class EPGController(QObject):
         if not channel_id:
             return []
         return self.service.get_upcoming_programs(channel_id)
+
+    def has_guide(self) -> bool:
+        return self.service.has_guide()
 
     @property
     def loaded_channel_count(self) -> int:
@@ -79,7 +92,7 @@ class EPGController(QObject):
         if emit_signal:
             self.loading_cancelled.emit()
 
-    def _start_load(self, loader, source: str, *, is_url: bool, xtream_identity: str = "") -> bool:
+    def _start_load(self, loader, source: str, *, is_url: bool, xtream_identity: str = "", **loader_kwargs) -> bool:
         self.cancel_loading(emit_signal=True)
         self._task_sequence += 1
         task_id = self._task_sequence
@@ -97,6 +110,7 @@ class EPGController(QObject):
             loader,
             source,
             cancel_callback=lambda: not self._is_active_task(task_id),
+            **loader_kwargs,
         )
         self._workers[task_id] = worker
         worker.signals.progress.connect(self._on_task_progress)
@@ -127,6 +141,8 @@ class EPGController(QObject):
         if self._active_task_id == task_id:
             self._active_task_id = None
             self.loading_finished.emit()
+        elif task_id in self._cancelled_task_ids:
+            self.stale_load_finished.emit()
         self._cancelled_task_ids.discard(task_id)
 
     def _is_active_task(self, task_id: int) -> bool:

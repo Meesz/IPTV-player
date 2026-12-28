@@ -58,13 +58,17 @@ python -m app.main
 
 ## Using the app
 
-**Add a source.** Click **Sources** in the header (or press `Ctrl+P`, or use File > Playlist Manager). In the Playlist Manager, open the **Add** menu and choose **From File...** (`.m3u`, `.m3u8`), **From URL...**, or **From Xtream Codes...**. The Xtream dialog asks for server URL, username, password, and output format; when editing a saved source, leaving the password blank keeps the saved one. The manager also offers **Edit** (rename, then change the file, URL, or Xtream details; the location of the currently active source cannot be changed), Remove, **Test Source**, and **Load Playlist**; right-clicking a source offers Edit, Test Source, and Remove.
+**Add a source.** Click **Sources** in the header (or press `Ctrl+P`, or use File > Playlist Manager). In the Playlist Manager, open the **Add** menu and choose **From File...** (`.m3u`, `.m3u8`), **From URL...**, or **From Xtream Codes...**. The Xtream dialog asks for server URL, username, password, and output format; when editing a saved source, leaving the password blank keeps the saved one. The manager also offers **Edit** (rename, then change the file, URL, or Xtream details), Remove, **Test Source**, and **Load Playlist**; double-clicking a source loads it, and right-clicking offers Edit, Test Source, and Remove. Changes are saved when the window closes; if you changed the active source's connection (not just its name), it is reloaded then. Removing a source also deletes its favorites and history. An `http://` server with a login triggers a warning, because the login is sent unencrypted.
 
-**Add a program guide (EPG).** Paste an XMLTV URL into the header's "XMLTV guide URL" field and click **Load guide**, or use EPG > **Load from File...**. EPG > **Refresh Last Source** (`Ctrl+R`) reloads the last guide. Parsed guide data is cached in the database, so it is still shown after a restart; manual file/URL guides are only re-downloaded when you load or refresh them. For an Xtream source with no manual guide, the provider's guide loads automatically after the playlist loads, and is downloaded again on a later playlist load once the cached copy is older than 12 hours; leaving the URL field empty and clicking **Load guide** switches back to it. A status chip shows when the guide was last updated.
+**Loading and switching.** The current list and playback stay until the new source has loaded. **Cancel** (or `Esc`) stops a load, and a failed or cancelled load keeps what you had; the exception is the reload after changing the active source's connection, where the old list is removed and playback stops. In M3U sources, favorites and history follow a channel whose stream address changed, if its name and group identify exactly one channel; saved entries are never deleted or merged for this. A saved channel that has disappeared and is in the way of another one is set aside and reports that it is no longer listed. The star follows the address, so if a saved channel disappears and nothing else saved moves to its old address, a new channel at that address shows as starred. Xtream addresses are rebuilt from the account, for example after a password change.
 
-**Browse.** The library has **Channels**, **Favorites**, and **Recent** tabs (Recent holds the last 12 channels). Pick a category from the searchable **Category** picker (or "All"), type in "Search channels or groups" (`Ctrl+L` focuses it), and sort A-Z, Z-A, by Group, or Favorites First. "Search within category" is on by default; turn it off to search all channels.
+**Add a program guide (EPG).** Paste an XMLTV URL into the header's "XMLTV guide URL" field and click **Load guide**, or use EPG > **Load from File...**. EPG > **Refresh Last Source** (`Ctrl+R`) reloads the last guide. Parsed guide data is cached in the database, so it is still shown after a restart; manual file/URL guides are only re-downloaded when you load or refresh them. When you have no manual guide, the source's own guide (the Xtream provider guide, or the playlist header's `url-tvg`) loads automatically after the playlist, and is downloaded again on a later playlist load once the cached copy is older than 12 hours; leaving the URL field empty and clicking **Load guide** switches back to it. A status chip shows when the guide was last updated.
 
-**Play.** Double-click a channel, or enable View > **Play on Single Click**. The player has play, stop, mute, volume, fullscreen, **Retry stream**, **Copy stream URL**, and **Channel info** buttons. Mark a favorite with the star **Favorite** button in the channel details panel. The View menu also toggles "Show Current Program in Lists" and "Show Library Panel".
+**Browse.** The library has **Channels**, **Favorites**, and **Recent** tabs (Recent holds the last 12 channels). Pick a category from the searchable **Category** picker (or "All"), type in "Search channels or groups" (`Ctrl+L` focuses it), and sort A-Z, Z-A, by Group, or Favorites First. "Search within category" is on by default; turn it off to search all channels. Every word must appear in the channel name or group, in any order; accents, case and a gap between a word and a number are ignored ("rtl4" finds "RTL 4 HD"), and channels without a group match "uncategorized". The number of matches is shown below the filters; when there are none, **Clear filters** resets the search and category.
+
+**Play.** Double-click a channel, or enable View > **Play on Single Click**. The player has play, stop, mute, volume, fullscreen, **Retry stream**, **Copy stream URL**, and **Channel info** buttons. Mark a favorite with the star **Favorite** button in the channel details panel. A dropped or stalled stream is reconnected automatically (up to five attempts with increasing delays). The View menu also toggles "Show Current Program in Lists" and "Show Library Panel", and **Theme** switches between dark and light. A larger system font scales the text. Window size, maximized state and position are restored (native Wayland does not allow restoring the position).
+
+`PgUp`/`PgDn` move through the open list in its shown order; on the Recent tab, through the order it had when you started. **Clear history** also forgets the previous channel.
 
 ### Keyboard shortcuts
 
@@ -74,13 +78,19 @@ python -m app.main
 | `Ctrl+R` | Refresh last EPG source |
 | `Ctrl+L` | Focus channel search |
 | `Ctrl+Q` | Quit |
-| `Space` | Play (or restart) the selected channel; there is no pause |
+| `Enter` | Play the selected row (Channels, Favorites, Recent) |
+| `Space` | Play the current channel, or the highlighted row when nothing is playing. Does nothing while the channel is starting or playing; restarts a stopped, failed or reconnecting one. There is no pause |
 | `M` | Mute |
 | `F` | Fullscreen |
-| `Esc` | Exit fullscreen |
+| `PgUp` / `PgDn` | Play the previous / next channel of the open list (a focused list, picker or slider pages through itself instead) |
+| `Backspace` | Play the channel watched before this one |
+| `Ctrl+Up` / `Ctrl+Down`, mouse wheel over the video | Volume up / down (not while muted) |
+| `Down` (in search) | Move to the channel list |
+| `Esc` | Clear the search (in the search box), cancel a playlist load, or exit fullscreen |
+| `Menu` key or right-click on a channel | Play, add or remove favorite, copy stream URL; Recent also offers Clear history |
 | `Up` / `Down` / `PgUp` / `PgDn`, `Enter`, `Esc` | Navigate, confirm, and close the category and sort pickers |
 
-`Space`, `M`, and `F` are handled by the main window, so they only work when the focused widget does not consume the key. Text fields (channel search, category search, XMLTV URL) and the channel lists (which use Qt's default key handling, such as type-ahead search) can swallow them.
+The single-key shortcuts work wherever the focus is, including in the channel lists and in fullscreen (where `Esc` and `F` leave fullscreen). Text fields (channel search, category search, XMLTV URL), open pickers, menus and dialogs keep their keys, and `Space` on a focused button or checkbox presses it.
 
 ## Your data
 
@@ -113,10 +123,12 @@ None are required for normal use; see `.env.example` for a template.
 ## Limitations
 
 - Playback depends on native VLC and platform-specific video embedding. Playback is refused with an error when embedded video is impossible (for example, a Wayland session without XWayland).
-- Xtream passwords are stored in the local SQLite database so sources can be reloaded, and the database is not encrypted. On POSIX systems `~/.simple_iptv` is restricted to mode 0700 and `database.db` to 0600 (Windows permissions are not changed). Logs mask `password`-style query values and URL userinfo passwords, but Xtream stream URLs carry the password in the path, so channel URLs must not be logged.
+- Xtream passwords are stored in the local SQLite database so sources can be reloaded, and the database is not encrypted. On POSIX systems `~/.simple_iptv` is restricted to mode 0700 and `database.db` to 0600 (Windows permissions are not changed). The last played stream URL is stored too, and for Xtream it contains the password; so do favorites, history and **Copy stream URL**. Logs mask password and token query values, URL userinfo passwords and Xtream-style stream paths, but other addresses can carry secrets, so channel URLs must not be logged.
+- A finite TS stream (a file rather than a live feed) is treated as live and replays when it ends.
 - Remote downloads are bounded: very large playlists, Xtream responses, or EPG files (including oversized decompressed gzip EPGs) are rejected with an error, and downloads exceeding a time budget are aborted on a best-effort basis.
 - No account system, remote sync, or multi-device state.
-- Channel logos are fetched directly by the channel list (10 s transfer timeout, up to 500 images cached in memory, nothing cached on disk). Unlike playlist and EPG downloads, logo responses have no size limit.
+- Channel logos are fetched only for the rows on screen (10 s transfer timeout, 2 MB per logo, images over about 9 megapixels are skipped, SVG logos are not shown, up to 500 cached in memory, nothing cached on disk). Failed logos are retried after a minute (ten minutes for missing ones).
+- When a playlist or Xtream source comes from a public server, the logo and guide addresses it offers are not loaded from your own computer or local network, except from the source's own host, and only local playlist files may name logo files on your disk (never network shares). Local playlist files, sources on your network and guide addresses you type yourself are not restricted.
 - Playlist and EPG downloads use blocking HTTP calls in worker tasks; cancelling ignores stale results but cannot always abort an in-flight request immediately.
 - Packaging and release distribution are not defined.
 

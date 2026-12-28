@@ -1,5 +1,7 @@
-from PyQt6.QtGui import QAction
-from PyQt6.QtWidgets import QLineEdit, QMenuBar, QPushButton
+from typing import cast
+
+from PyQt6.QtGui import QAction, QActionGroup
+from PyQt6.QtWidgets import QLineEdit, QMenu, QMenuBar, QPushButton
 
 
 class MenuBar(QMenuBar):
@@ -13,7 +15,7 @@ class MenuBar(QMenuBar):
         self._init_view_menu()
 
     def _init_file_menu(self):
-        file_menu = self.addMenu("&File")
+        file_menu = cast(QMenu, self.addMenu("&File"))  # None only in the stubs
 
         self.playlist_manager_action = QAction("&Playlist Manager", self)
         self.playlist_manager_action.setShortcut("Ctrl+P")
@@ -23,11 +25,15 @@ class MenuBar(QMenuBar):
 
         exit_action = QAction("&Exit", self)
         exit_action.setShortcut("Ctrl+Q")
-        exit_action.triggered.connect(lambda: self.parent().close() if self.parent() else None)
+        exit_action.triggered.connect(self._close_window)
         file_menu.addAction(exit_action)
 
+    def _close_window(self) -> None:
+        if parent := self.parentWidget():
+            parent.close()
+
     def _init_epg_menu(self):
-        epg_menu = self.addMenu("&EPG")
+        epg_menu = cast(QMenu, self.addMenu("&EPG"))
 
         self.load_epg_file_action = QAction("Load from &File...", self)
         epg_menu.addAction(self.load_epg_file_action)
@@ -39,6 +45,7 @@ class MenuBar(QMenuBar):
         self.epg_url_input = QLineEdit()
         self.epg_url_input.setObjectName("epg_url_input")
         self.epg_url_input.setPlaceholderText("XMLTV guide URL")
+        self.epg_url_input.setAccessibleName("XMLTV guide URL")
         self.epg_url_input.setMaximumWidth(320)
         self.epg_url_input.setClearButtonEnabled(True)
         self.load_epg_url_button = QPushButton("Load guide")
@@ -46,7 +53,7 @@ class MenuBar(QMenuBar):
         self.load_epg_url_button.setToolTip("Load the XMLTV guide from this URL")
 
     def _init_view_menu(self):
-        view_menu = self.addMenu("&View")
+        view_menu = cast(QMenu, self.addMenu("&View"))
 
         self.play_on_single_click_action = QAction("Play on Single Click", self)
         self.play_on_single_click_action.setCheckable(True)
@@ -60,3 +67,13 @@ class MenuBar(QMenuBar):
         self.show_library_panel_action.setCheckable(True)
         self.show_library_panel_action.setChecked(True)
         view_menu.addAction(self.show_library_panel_action)
+
+        self.theme_menu = cast(QMenu, view_menu.addMenu("&Theme"))
+        self.theme_group = QActionGroup(self)
+        self.theme_actions: dict[str, QAction] = {}
+        for mode, text in (("dark", "&Dark"), ("light", "&Light")):
+            action = QAction(text, self.theme_group)
+            action.setCheckable(True)
+            action.setData(mode)
+            self.theme_menu.addAction(action)
+            self.theme_actions[mode] = action

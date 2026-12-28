@@ -54,7 +54,7 @@ def _install_get(monkeypatch, responses):
             raise item
         return item
 
-    monkeypatch.setattr("core.services.playlist_service.requests.get", fake_get)
+    monkeypatch.setattr("core.bounded_download.requests.get", fake_get)
     return calls
 
 
@@ -168,3 +168,69 @@ def test_search_matches_group_case_insensitively():
     # Neither "bravo" nor "Alpha" has "news" in its name; only the group matches.
     assert [channel.name for channel in by_group] == ["Alpha", "bravo"]
     assert [channel.name for channel in by_name] == ["Charlie"]
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("rtl4", ["NL | RTL 4 HD", "RTL4"]),
+        ("rtl 4", ["NL | RTL 4 HD", "RTL4"]),
+        ("RTL-4", ["NL | RTL 4 HD", "RTL4"]),
+        ("hd  rtl", ["NL | RTL 4 HD"]),
+        ("dutch rtl", ["NL | RTL 4 HD"]),
+        ("tele foot", ["Télé Foot"]),
+        ("uncategorized tele", ["Télé Foot"]),
+        ("24", []),  # "2 4ever" is not "24": only a letter and a number are joined
+    ],
+)
+def test_search_matches_every_word_ignoring_accents_case_and_spacing(query, expected):
+    playlist = Playlist(
+        channels=[
+            Channel(name="NL | RTL 4 HD", url="http://e/1", group="Dutch"),
+            Channel(name="RTL4", url="http://e/2", group="Other"),
+            Channel(name="Télé Foot", url="http://e/3"),
+            Channel(name="2 4ever", url="http://e/4", group="Music"),
+        ]
+    )
+
+    results = PlaylistService(_NoRepository()).search_channels(query, playlist=playlist)
+
+    assert [channel.name for channel in results] == expected
+
+
+_AWKWARD_NAMES = [
+    "NPO 1 - Extra",
+    "NL - RTL 4",
+    "H.265 - 1",
+    "24/7: Friends",
+    "- - -",
+    "_ . Sport . _",
+    "A .5",
+    "5. A",
+    "1 . 2",
+    "RTL-4 -",
+]
+
+
+@pytest.mark.parametrize("name", _AWKWARD_NAMES)
+def test_every_channel_is_found_by_its_own_name(name):
+    playlist = Playlist(channels=[Channel(name=n, url=f"http://e/{i}") for i, n in enumerate(_AWKWARD_NAMES)])
+
+    results = PlaylistService(_NoRepository()).search_channels(name, playlist=playlist)
+
+    assert name in [channel.name for channel in results]
+
+
+@pytest.mark.parametrize("query", ["rtl-", "rtl -", ". rtl _"])
+def test_a_half_typed_name_with_a_separator_still_matches(query):
+    playlist = Playlist(channels=[Channel(name="RTL-4", url="http://e/1"), Channel(name="NPO", url="http://e/2")])
+
+    results = PlaylistService(_NoRepository()).search_channels(query, playlist=playlist)
+
+    assert [channel.name for channel in results] == ["RTL-4"]
+
+
+def test_a_query_of_only_separators_does_not_filter():
+    playlist, service = _sort_fixture()
+
+    assert len(service.search_channels(" - _ . ", playlist=playlist)) == 4

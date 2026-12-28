@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
 from core.models import Channel, Program
 from ui.styles.icons import make_icon
 from ui.styles.themes import Themes
+from ui.utils.plain_text import literal
 from ui.utils.time_format import format_display_time
 from ui.widgets.epg_widget import EPGWidget
 from ui.widgets.player_widget import PlayerWidget
@@ -23,6 +24,8 @@ _BUTTON_SIZE = QSize(34, 32)
 _EPG_MIN_WIDTH = 180
 _EPG_MAX_WIDTH = 320
 _INFO_MAX_HEIGHT = 180
+COPY_URL_LABEL = "Copy stream URL"
+COPY_LOGIN_URL_LABEL = "Copy stream URL (contains your login)"
 
 
 class ElidedLabel(QLabel):
@@ -34,6 +37,7 @@ class ElidedLabel(QLabel):
 
     def __init__(self, text: str = "", parent: QWidget | None = None):
         super().__init__(parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self._full_text = ""
         self._head = ""
         self._suffix = ""
@@ -52,7 +56,7 @@ class ElidedLabel(QLabel):
         self._head = head
         self._suffix = suffix
         self._full_text = head + suffix
-        self.setToolTip(self._full_text)
+        self.setToolTip(literal(self._full_text))
         self._apply_elision()
 
     def _apply_elision(self) -> None:
@@ -90,6 +94,7 @@ class ClampedTextLabel(QLabel):
     def __init__(self, max_lines: int = 2, parent: QWidget | None = None):
         super().__init__(parent)
         self._max_lines = max_lines
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self._full_text = ""
         self.setWordWrap(False)
         self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
@@ -103,7 +108,7 @@ class ClampedTextLabel(QLabel):
     def setText(self, text: str | None) -> None:
         text = "" if text is None else text
         self._full_text = text
-        self.setToolTip(text)
+        self.setToolTip(literal(text))
         self._apply_clamp()
 
     def _wrapped_lines(self, width: int) -> list[str]:
@@ -303,8 +308,9 @@ class RightPanel(QFrame):
         self.epg_widget.setMaximumWidth(_EPG_MAX_WIDTH)
         row.addWidget(self.epg_widget, stretch=2)
 
-    def set_theme_mode(self, mode: str) -> None:
+    def set_theme_mode(self, mode: str, font_scale: float = 1.0) -> None:
         self._theme_mode = mode
+        self.now_playing_card.setMaximumHeight(round(_INFO_MAX_HEIGHT * font_scale))
         self._refresh_icons()
 
     def _icon(self, name: str, color_key: str):
@@ -334,9 +340,10 @@ class RightPanel(QFrame):
         self.volume_value_label.setText(f"{value}%")
 
     @staticmethod
-    def _set_button_label(button: QPushButton, tooltip: str) -> None:
+    def _set_button_label(button: QPushButton, tooltip: str, name: str = "") -> None:
         button.setToolTip(tooltip)
-        button.setAccessibleName(tooltip.split(" (", maxsplit=1)[0])
+        # Without a name of its own, the tooltip minus its shortcut.
+        button.setAccessibleName(name or tooltip.split(" (", maxsplit=1)[0])
 
     def set_muted(self, muted: bool) -> None:
         self.mute_button.setChecked(muted)
@@ -380,14 +387,18 @@ class RightPanel(QFrame):
 
     def _set_program_description(self, text: str) -> None:
         self.program_description_label.setText(text)
-        self.program_description_label.setToolTip(text)
+        self.program_description_label.setToolTip(literal(text))
 
     def set_now_playing(
         self,
         channel: Channel | None,
         program: Program | None,
         playlist_label: str = "",
+        *,
+        url_has_login: bool = False,
     ) -> None:
+        copy_label = COPY_LOGIN_URL_LABEL if channel and url_has_login else COPY_URL_LABEL
+        self._set_button_label(self.copy_url_button, copy_label, copy_label)
         if not channel:
             self.channel_title_label.setText("No channel selected")
             self.channel_meta_label.setText("Pick a channel from the guide to start watching.")
@@ -427,10 +438,7 @@ class RightPanel(QFrame):
         self.program_title_label.setText("")
         self._set_program_description("")
         self.copy_url_button.setEnabled(False)
-
-    def set_stream_url(self, url: str) -> None:
-        self._current_stream_url = url
-        self.copy_url_button.setEnabled(bool(url))
+        self._set_button_label(self.copy_url_button, COPY_URL_LABEL)
 
     @property
     def current_stream_url(self) -> str:

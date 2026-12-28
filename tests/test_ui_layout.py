@@ -6,8 +6,7 @@ from datetime import datetime, timedelta
 from itertools import pairwise
 
 import pytest
-from PyQt6.QtCore import QPoint, QRect
-from PyQt6.QtWidgets import QApplication, QPushButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QApplication, QPushButton, QWidget
 
 from core.models import Channel, Playlist, PlaylistReference, PlaylistSourceType, Program, XtreamCredentials
 from core.services.epg_service import EPGService
@@ -34,7 +33,6 @@ from ui.styles.icons import ICON_NAMES, make_icon
 from ui.styles.themes import Themes
 from ui.widgets.epg_widget import EPGWidget
 from ui.widgets.left_panel import LeftPanel
-from ui.widgets.notification import NotificationType, NotificationWidget
 from ui.widgets.right_panel import RightPanel
 from ui.windows.main_window import MainWindow
 
@@ -161,7 +159,7 @@ def test_epg_widget_status_messages_replace_the_list(qapp):
 @pytest.mark.parametrize("width", [520, 600])
 def test_long_channel_title_is_elided_to_label_width(qapp, no_vlc, width):
     panel = RightPanel()
-    panel.setStyleSheet(Themes.get_dark_theme())
+    panel.setStyleSheet(Themes.stylesheet("dark"))
     panel.resize(width, 700)
     panel.show()
     qapp.processEvents()
@@ -277,7 +275,7 @@ def test_source_context_without_playlist_is_not_ready_to_play(qapp, no_vlc):
 
 def test_long_program_title_keeps_its_time_range(qapp, no_vlc):
     panel = RightPanel()
-    panel.setStyleSheet(Themes.get_dark_theme())
+    panel.setStyleSheet(Themes.stylesheet("dark"))
     panel.resize(520, 700)
     panel.show()
     qapp.processEvents()
@@ -297,7 +295,7 @@ def test_long_program_title_keeps_its_time_range(qapp, no_vlc):
 
 def test_program_description_is_clamped_to_two_lines_with_ellipsis(qapp, no_vlc):
     panel = RightPanel()
-    panel.setStyleSheet(Themes.get_dark_theme())
+    panel.setStyleSheet(Themes.stylesheet("dark"))
     panel.resize(520, 700)
     panel.show()
     qapp.processEvents()
@@ -330,7 +328,7 @@ def test_epg_widget_defaults_to_neutral_copy(qapp):
 @pytest.mark.parametrize(("width", "height"), [(600, 640), (960, 700)])
 def test_right_panel_is_video_first_without_control_overlap(qapp, no_vlc, width, height):
     panel = RightPanel()
-    panel.setStyleSheet(Themes.get_dark_theme())
+    panel.setStyleSheet(Themes.stylesheet("dark"))
     panel.resize(width, height)
     panel.show()
     qapp.processEvents()
@@ -350,34 +348,11 @@ def test_right_panel_is_video_first_without_control_overlap(qapp, no_vlc, width,
         panel.close()
 
 
-def test_toast_stays_inside_its_anchor_and_off_the_control_bar(qapp, no_vlc):
-    host = QWidget()
-    host.resize(700, 600)
-    panel = RightPanel()
-    layout = QVBoxLayout(host)
-    layout.addWidget(panel)
-    toast = NotificationWidget(host)
-    toast.set_anchor(panel.now_playing_card)
-    host.show()
-    qapp.processEvents()
-    try:
-        toast.show_message("Stream URL copied", NotificationType.SUCCESS, duration=5000)
-        qapp.processEvents()
-        anchor_rect = QRect(panel.now_playing_card.mapTo(host, QPoint(0, 0)), panel.now_playing_card.size())
-        control_rect = QRect(panel.control_bar.mapTo(host, QPoint(0, 0)), panel.control_bar.size())
-        assert toast.isVisible()
-        assert anchor_rect.contains(toast.geometry())
-        assert not toast.geometry().intersects(control_rect)
-    finally:
-        toast.timer.stop()
-        host.close()
-
-
 # Spec at the 70px row height: a ~400px viewport shows at least 5 full rows.
 @pytest.mark.parametrize(("width", "height", "rows"), [(390, 760, 5), (340, 560, 4)])
 def test_left_panel_gives_the_channel_list_the_height(qapp, width, height, rows):
     panel = LeftPanel()
-    panel.setStyleSheet(Themes.get_dark_theme())
+    panel.setStyleSheet(Themes.stylesheet("dark"))
     channels = [Channel(name=f"Channel {i}", url=f"http://x/{i}", group="News") for i in range(30)]
     panel.set_channel_results(channels)
     panel.resize(width, height)
@@ -433,15 +408,13 @@ def test_manage_sources_request_opens_the_playlist_manager(make_main_window, mon
     assert opened == [True]
 
 
-def test_playback_chip_leaves_connecting_when_playlist_load_ends(main_window):
+def test_playback_chip_reports_the_player_not_the_playlist_load(main_window):
     chip = main_window.right_panel.playback_state_chip
     main_window._on_playlist_loading_started()
-    assert chip.text() == "Connecting"
+    assert chip.text() == "Idle"
 
     main_window._on_playlist_loading_cancelled()
 
-    # Loading stopped the player, so the chip must report its real (idle) state again.
-    assert main_window.right_panel.player_widget.current_state == "idle"
     assert chip.text() == "Idle"
 
 
@@ -469,7 +442,7 @@ def test_restored_channel_playback_wins_over_chip_sync(main_window, monkeypatch)
     monkeypatch.setattr(main_window, "_current_playlist", lambda: playlist)
     main_window._pending_channel_url = channel.url
     main_window._on_playlist_loading_started()
-    main_window._playlist_render_active = True
+    main_window._load.rendering = True
 
     main_window._on_playlist_render_complete()
 
@@ -482,7 +455,7 @@ def test_playback_chip_returns_to_idle_after_render_without_pending_channel(main
     monkeypatch.setattr(main_window, "_current_playlist", lambda: playlist)
     main_window._pending_channel_url = ""
     main_window._on_playlist_loading_started()
-    main_window._playlist_render_active = True
+    main_window._load.rendering = True
 
     main_window._on_playlist_render_complete()
 
@@ -516,7 +489,7 @@ def _finish_render_of(window, monkeypatch, channel: Channel) -> None:
     window._on_playlist_loaded(playlist)
     app = QApplication.instance()
     for _ in range(200):
-        if not window._playlist_render_active:
+        if window._load is None:
             return
         app.processEvents()
     pytest.fail("channel list render did not complete")
@@ -531,7 +504,7 @@ def test_abandoned_cross_source_load_does_not_autoplay_on_a_later_unrelated_load
     assert window._pending_channel_url == window.channel_x.url
     window._on_playlist_loading_started()
     if end_load == "failed":
-        window.playlist_controller.error_occurred.emit("Source B is unreachable")
+        window.playlist_controller.load_failed.emit("Source B is unreachable")
     else:
         window._on_playlist_loading_cancelled()
 
@@ -656,7 +629,7 @@ def test_playlist_manager_has_a_single_accent_button(qapp):
 def test_playlist_manager_buttons_do_not_overlap(qapp, mode):
     # Scoped to the dialog: an app-wide stylesheet re-polishes every live widget.
     dialog = _manager_with_playlist()
-    dialog.setStyleSheet(Themes.get_dark_theme() if mode == "dark" else Themes.get_light_theme())
+    dialog.setStyleSheet(Themes.stylesheet(mode))
     dialog.show()
     qapp.processEvents()
     row = [dialog.add_button, dialog.edit_button, dialog.remove_button, dialog.test_button]

@@ -47,14 +47,14 @@ The app currently supports:
 1. Open **File -> Playlist Manager**, click **Sources** in the header, or use `Ctrl+P`.
 2. Add a local file, HTTP(S) URL, or Xtream source.
 3. Optionally test the source.
-4. Load the selected source into the main channel list.
+4. Load the selected source into the main channel list. The previous list and playback stay until it has loaded; a cancelled or failed load keeps them.
 5. The app stores source metadata and the last loaded source in SQLite.
 
 ### Load EPG data
 
-1. Load an XMLTV file from the EPG menu, or enter an EPG URL in the toolbar. For an Xtream source with no manual guide, the app loads the provider guide after the playlist loads; clicking "Load guide" with an empty URL field switches back to it.
+1. Load an XMLTV file from the EPG menu, or enter an EPG URL in the toolbar. With no manual guide, the app loads the source's own guide (Xtream or `url-tvg`) after the playlist loads; clicking "Load guide" with an empty URL field switches back to it.
 2. The app downloads/parses the source in a background task.
-3. Parsed programs are cached in SQLite and current program data appears in the channel list and now-playing area when channel IDs match. The cache survives restarts; manual guides reload only on an explicit load or refresh, and the Xtream provider guide is re-downloaded on playlist load once it is older than 12 hours.
+3. Parsed programs are cached in SQLite and current program data appears in the channel list and now-playing area when channel IDs match. The cache survives restarts; manual guides reload only on an explicit load or refresh, and the source's own guide is re-downloaded on playlist load once it is older than 12 hours.
 
 ### Browse and play channels
 
@@ -79,6 +79,8 @@ The app currently supports:
 - M3U parsing with UTF-8 (with or without BOM), UTF-16 only when a BOM is present, and cp1252/latin-1 fallback; double-quoted, single-quoted, or unquoted attributes; numeric metadata warnings, and orphan stream warnings.
 - Background playlist and EPG loading with stale worker result suppression.
 - Virtualized rich channel rows with channel logos (HTTP(S) or local paths, with generated placeholders), badges, current program text, and offscreen paint coverage.
+- Favorites and history that follow renamed stream addresses in M3U sources.
+- Automatic reconnect and stall detection, keyboard control including zapping, fullscreen, dark and light themes.
 - Startup error dialogs for database/bootstrap failures and VLC-unavailable warnings.
 
 ## Planned Features

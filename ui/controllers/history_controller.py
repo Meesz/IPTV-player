@@ -19,10 +19,23 @@ class HistoryController(QObject):
     def record_channel(self, channel: Channel, playlist_path: str) -> None:
         try:
             self.service.record_channel(channel, playlist_path)
+        except Exception:
+            logger.exception("Failed to record %.80r in watch history", channel.name)
+            self.error_occurred.emit(
+                "Could not save this channel to your watch history. Playback is not affected; "
+                "check free disk space if this continues."
+            )
+        else:
             self.changed.emit()
-        except Exception as exc:
-            logger.exception("Failed to record %r in watch history", channel.name)
-            self.error_occurred.emit(str(exc))
+
+    def clear(self) -> None:
+        try:
+            self.service.clear()
+        except Exception:
+            logger.exception("Failed to clear watch history")
+            self.error_occurred.emit("Could not clear your watch history. Try again in a moment.")
+        else:
+            self.changed.emit()
 
     def get_recent_channels(self, limit: int = 12) -> list[Channel]:
         return self.service.get_recent_channels(limit=limit)

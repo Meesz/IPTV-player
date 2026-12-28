@@ -7,6 +7,7 @@ from concurrent.futures import CancelledError
 import pytest
 from PyQt6.QtCore import Qt, QThreadPool
 
+from core.bounded_download import Download
 from core.models import PlaylistReference, PlaylistSourceType
 from core.services.playlist_service import PlaylistService
 from infra.db.playlist_repository import PlaylistRepository
@@ -15,7 +16,7 @@ from infra.parsers.m3u_parser import M3UParser
 from ui.controllers.playlist_controller import PlaylistController
 from ui.dialogs.playlist_manager_dialog import PlaylistManagerDialog
 
-M3U = b'#EXTM3U\n#EXTINF:-1 group-title="G",One\nhttp://example.com/one\n'
+M3U = Download(b'#EXTM3U\n#EXTINF:-1 group-title="G",One\nhttp://example.com/one\n', "https://example.com/list.m3u")
 
 
 def _service(tmp_path) -> PlaylistService:

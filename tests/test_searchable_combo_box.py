@@ -61,6 +61,15 @@ def test_filter_matches_any_part_case_insensitively_and_keeps_all(combo):
     assert _visible_texts(combo) == ["All", "Netherlands Kids"]
 
 
+@pytest.mark.parametrize("typed", ["uk ", " uk", "uk| "])
+def test_filter_ignores_spaces_at_the_edges(combo, typed):
+    combo.showPopup()
+
+    combo.search_field.setText(typed)
+
+    assert _visible_texts(combo) == ["All", "UK| SPORTS"]
+
+
 def test_no_match_shows_message(combo):
     combo.showPopup()
     combo.search_field.setText("zzz")
@@ -140,6 +149,16 @@ def test_items_repopulated_after_clear_are_filterable(combo):
     combo.search_field.setText("news")
 
     assert _visible_texts(combo) == ["All", "DE| NEWS"]
+
+
+@pytest.mark.parametrize("query", ["lodz", "ŁÓDŹ", "lodz-", "łódź tv4"])
+def test_filter_folds_letters_like_the_channel_search(combo, query):
+    combo.addItem("PL| Łódź TV 4")
+    combo.showPopup()
+
+    combo.search_field.setText(query)
+
+    assert _visible_texts(combo) == ["All", "PL| Łódź TV 4"]
 
 
 def test_empty_combo_does_not_open(qapp):

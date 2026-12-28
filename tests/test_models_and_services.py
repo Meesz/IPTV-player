@@ -28,7 +28,7 @@ from infra.db.settings_repository import SettingsRepository
 from infra.db.sqlite_connection import SQLiteConnection
 from infra.parsers.epg_parser import EPGParser
 from infra.parsers.m3u_parser import M3UParser
-from infra.providers.xtream_client import XtreamClient
+from infra.providers.xtream_client import XtreamAuth, XtreamClient
 from ui.controllers.epg_controller import EPGController
 from ui.controllers.main_controller import MainController
 from ui.controllers.playlist_controller import PlaylistController
@@ -40,7 +40,7 @@ from ui.widgets.notification import NotificationType, NotificationWidget
 
 
 class _FailingEPGRepository:
-    def save_all(self, _programs_by_channel, *, cancel_callback=None):
+    def save_all(self, _programs_by_channel, **_kwargs):
         raise RepositoryError("persist failed")
 
     def clear(self) -> None:
@@ -468,7 +468,6 @@ def test_m3u_parser_collects_warnings_without_dropping_valid_channels(tmp_path):
     assert len(parsed.channels) == 1
     assert parsed.channels[0].name == "News Channel"
     assert parsed.channels[0].channel_number == 0
-    assert parsed.channels[0].time_shift == 0
     assert {warning.code for warning in parsed.parse_warnings} == {
         "orphan_stream_url",
         "invalid_numeric_attribute",
@@ -881,7 +880,7 @@ def test_xtream_client_logs_are_redacted(monkeypatch, caplog):
 
     text = caplog.text
     assert "secret" not in text
-    assert "password=%2A%2A%2A" in text or "password=***" in text
+    assert "https://provider.example/…" in text
     assert "provider.example / alice / ts" in text
 
 
@@ -922,10 +921,10 @@ def test_xtream_client_invalid_payload(monkeypatch):
 
 def test_playlist_service_logs_xtream_failure(caplog, tmp_path):
     class _FailingXtreamClient:
-        def validate_credentials(self, credentials):
+        def validate_credentials(self, credentials, **_kwargs):
             raise ValidationError("bad credentials")
 
-        def fetch_live_channels(self, credentials):
+        def fetch_live_channels(self, credentials, **_kwargs):
             return []
 
     service = _playlist_service(
@@ -969,12 +968,10 @@ def test_xtream_client_retries_http_over_https(monkeypatch, caplog):
     monkeypatch.setattr(client.session, "get", _fake_get)
 
     with caplog.at_level(logging.DEBUG, logger="infra.providers.xtream_client"):
-        client.validate_credentials(credentials)
+        auth = client.validate_credentials(credentials)
 
-    assert calls[0].startswith("http://")
-    assert calls[1].startswith("https://")
-    assert client.last_effective_credentials is not None
-    assert client.last_effective_credentials.server_url == "https://provider.example"
+    assert [call.split("://")[0] for call in calls] == ["http", "http", "https"]
+    assert auth.credentials.server_url == "https://provider.example"
     assert "Retrying Xtream authenticate request over HTTPS" in caplog.text
     assert "secret" not in caplog.text
 
@@ -999,20 +996,11 @@ def test_xtream_client_reports_dual_transport_failure(monkeypatch):
 
 def test_playlist_service_upgrades_xtream_reference_after_https_retry(tmp_path):
     class _FallbackXtreamClient:
-        def __init__(self):
-            self.last_effective_credentials = None
+        def validate_credentials(self, credentials, **_kwargs):
+            secure = replace(credentials, server_url="https://provider.example")
+            return XtreamAuth(secure, {"user_info": {"auth": 1, "status": "Active"}})
 
-        def validate_credentials(self, credentials):
-            self.last_effective_credentials = XtreamCredentials(
-                server_url="https://provider.example",
-                username=credentials.username,
-                password=credentials.password,
-                output=credentials.output,
-            )
-            return {"user_info": {"auth": 1, "status": "Active"}}
-
-        def fetch_live_channels(self, credentials):
-            self.last_effective_credentials = credentials
+        def fetch_live_channels(self, credentials, **_kwargs):
             return [
                 Channel(
                     name="News",

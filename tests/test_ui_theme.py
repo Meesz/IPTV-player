@@ -44,7 +44,7 @@ def test_theme_color_returns_valid_qcolor(qapp, mode):
 
 def test_both_themes_share_token_keys_and_build_stylesheets(qapp):
     assert set(Themes.tokens("dark")) == set(Themes.tokens("light"))
-    for sheet in (Themes.get_dark_theme(), Themes.get_light_theme()):
+    for sheet in (Themes.stylesheet("dark"), Themes.stylesheet("light")):
         assert "QPushButton" in sheet
         assert "{" in sheet
         assert "qlineargradient" not in sheet
@@ -211,7 +211,7 @@ def test_standard_dialogs_paint_an_opaque_themed_background(qapp, mode):
     # The global `QWidget { background: transparent }` rule left Qt's own dialogs unpainted,
     # so the window manager showed stale pixels (a smear) while they were dragged.
     host = QWidget()
-    host.setStyleSheet(Themes.get_dark_theme() if mode == "dark" else Themes.get_light_theme())
+    host.setStyleSheet(Themes.stylesheet(mode))
     panel = Themes.color(mode, "panel")
     try:
         for name, dialog in _standard_dialogs(host).items():
@@ -229,7 +229,7 @@ def test_standard_dialogs_paint_an_opaque_themed_background(qapp, mode):
 @pytest.mark.parametrize("mode", ["dark", "light"])
 def test_file_dialog_list_uses_theme_colors(qapp, mode):
     host = QWidget()
-    host.setStyleSheet(Themes.get_dark_theme() if mode == "dark" else Themes.get_light_theme())
+    host.setStyleSheet(Themes.stylesheet(mode))
     try:
         dialog = _standard_dialogs(host)["file"]
         dialog.show()

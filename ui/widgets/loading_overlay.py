@@ -26,11 +26,13 @@ class LoadingOverlay(QFrame):
         card_layout.setSpacing(8)
 
         self.title_label = QLabel("Loading")
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
         self.title_label.setObjectName("busy_title")
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         card_layout.addWidget(self.title_label)
 
         self.detail_label = QLabel("Please wait.")
+        self.detail_label.setTextFormat(Qt.TextFormat.PlainText)
         self.detail_label.setObjectName("busy_detail")
         self.detail_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.detail_label.setWordWrap(True)

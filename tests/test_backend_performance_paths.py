@@ -196,7 +196,7 @@ def test_epg_parse_rejects_wrong_root(tmp_path):
 
 
 def test_epg_parse_reports_malformed_xml_as_value_error(tmp_path):
-    xml = _XMLTV.replace("</tv>", "")
+    xml = "<tv><programme"
 
     with pytest.raises(ValueError, match="Malformed XML in EPG file"):
         EPGParser.parse(_write(tmp_path, xml))
@@ -228,7 +228,7 @@ def test_epg_parse_restores_gc_state(tmp_path, initially_enabled):
 
 
 def test_epg_parse_restores_gc_state_on_error(tmp_path):
-    path = _write(tmp_path, _XMLTV.replace("</tv>", ""))
+    path = _write(tmp_path, "<tv><programme")
     was_enabled = gc.isenabled()
     try:
         gc.enable()
@@ -244,8 +244,8 @@ def test_epg_parse_restores_gc_state_on_error(tmp_path):
 
 def _fetch_channels(monkeypatch, credentials, streams):
     client = XtreamClient()
-    monkeypatch.setattr(client, "fetch_live_categories", lambda creds: {"1": "News"})
-    monkeypatch.setattr(client, "_request_json", lambda creds, params: streams)
+    monkeypatch.setattr(client, "fetch_live_categories", lambda creds, **_kwargs: {"1": "News"})
+    monkeypatch.setattr(client, "_request_json", lambda creds, params, cancel_callback=None: streams)
     return client.fetch_live_channels(credentials)
 
 

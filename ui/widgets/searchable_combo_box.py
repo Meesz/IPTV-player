@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from PyQt6.QtCore import QEvent, QModelIndex, QObject, QPoint, QRect, QSortFilterProxyModel, Qt
-from PyQt6.QtGui import QKeyEvent, QMouseEvent
+from PyQt6.QtGui import QKeyEvent, QMouseEvent, QWheelEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -17,17 +17,23 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from core.models import fold_text
+
 _POPUP_MAX_LIST_HEIGHT = 300
 _POPUP_MIN_WIDTH = 260
 
 
 class _PinnedFilterProxy(QSortFilterProxyModel):
-    """Case-insensitive substring filter that always keeps pinned items visible."""
+    """Substring filter that folds text like the channel search and always keeps pinned items."""
 
     def __init__(self, pinned_texts: Iterable[str], parent: QObject | None = None):
         super().__init__(parent)
         self._pinned = frozenset(pinned_texts)
-        self.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self._needle = ""
+
+    def set_needle(self, text: str) -> None:
+        self._needle = fold_text(text).strip(" ._-")
+        self.invalidate()
 
     def is_pinned(self, source_row: int) -> bool:
         source = self.sourceModel()
@@ -36,9 +42,10 @@ class _PinnedFilterProxy(QSortFilterProxyModel):
         return source.index(source_row, 0).data() in self._pinned
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
-        if self.is_pinned(source_row):
+        source = self.sourceModel()
+        if source is None or not self._needle or self.is_pinned(source_row):
             return True
-        return super().filterAcceptsRow(source_row, source_parent)
+        return self._needle in fold_text(str(source.index(source_row, 0, source_parent).data() or ""))
 
 
 class _SearchPopup(QFrame):
@@ -93,7 +100,15 @@ class _SearchPopup(QFrame):
         super().mousePressEvent(event)
 
 
-class SearchableComboBox(QComboBox):
+class WheelSafeComboBox(QComboBox):
+    """A closed combo that the mouse wheel passes over without changing the choice."""
+
+    def wheelEvent(self, event: QWheelEvent | None) -> None:
+        if event is not None:
+            event.ignore()
+
+
+class SearchableComboBox(WheelSafeComboBox):
     """Combo box with the standard closed look whose popup can be filtered by typing.
 
     Items whose text is in ``pinned_texts`` stay visible whatever the filter. The public
@@ -113,6 +128,7 @@ class SearchableComboBox(QComboBox):
         self._proxy.setSourceModel(self.model())
         self._popup = _SearchPopup(self, empty_text)
         self._popup.search_field.setPlaceholderText(search_placeholder)
+        self._popup.search_field.setAccessibleName(search_placeholder)
         self._popup.list_view.setModel(self._proxy)
         self._popup.list_view.clicked.connect(self._choose_popup_index)
         self._popup.search_field.textChanged.connect(self._apply_filter)
@@ -162,7 +178,7 @@ class SearchableComboBox(QComboBox):
         self._popup.hide()
 
     def _apply_filter(self, text: str) -> None:
-        self._proxy.setFilterFixedString(text)
+        self._proxy.set_needle(text)
         view = self.popup_list
         source = self.model()
         if text:

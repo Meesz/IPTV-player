@@ -1,16 +1,12 @@
 from __future__ import annotations
 
-from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPixmap
-from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
-    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -22,10 +18,11 @@ from PyQt6.QtWidgets import (
 )
 
 from core.models import Channel, Program
-from ui.styles.themes import Themes
+from core.redaction import redact_url
 from ui.widgets.channel_list_view import ChannelListView
+from ui.widgets.logo_provider import ChannelLogoProvider
 from ui.widgets.search_bar import SearchBar
-from ui.widgets.searchable_combo_box import SearchableComboBox
+from ui.widgets.searchable_combo_box import SearchableComboBox, WheelSafeComboBox
 
 SORT_OPTIONS = [
     ("A-Z", "name_asc"),
@@ -34,7 +31,11 @@ SORT_OPTIONS = [
     ("Favorites First", "favorites_first"),
 ]
 
+_MIN_WIDTH = 340
+_MAX_MIN_WIDTH = 420
+
 _OPEN_MANAGER_LABEL = "Open Playlist Manager"
+_CLEAR_FILTERS_LABEL = "Clear filters"
 _EMPTY_CHANNELS_TITLE = "No channels match"
 _EMPTY_CHANNELS_DETAIL = "Adjust the category or search filters to broaden the results."
 _EMPTY_FAVORITES_TITLE = "No favorite channels"
@@ -43,110 +44,14 @@ _EMPTY_RECENT_TITLE = "Nothing played recently"
 _EMPTY_RECENT_DETAIL = "Recently watched channels will appear here after playback starts."
 
 
-_LOGO_CACHE_MAX_ENTRIES = 500
-_LOGO_TRANSFER_TIMEOUT_MS = 10_000
-
-
-class ChannelLogoProvider(QWidget):
-    logo_loaded = pyqtSignal(str, object)
-
-    def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent)
-        self._manager = QNetworkAccessManager(self)
-        self._manager.finished.connect(self._on_reply_finished)
-        self._cache: OrderedDict[str, QPixmap] = OrderedDict()
-        self._inflight: dict[QNetworkReply, str] = {}
-        self._theme_mode = "dark"
-
-    def set_theme_mode(self, mode: str) -> None:
-        self._theme_mode = mode
-        self._cache.clear()
-
-    def request_logo(self, source: str, fallback_text: str) -> QPixmap:
-        if not source:
-            return self._fallback_logo(fallback_text, self._theme_mode)
-
-        cached = self._cache.get(source)
-        if cached is not None:
-            self._cache.move_to_end(source)
-            return cached
-
-        if source.startswith(("http://", "https://")):
-            if source not in self._inflight.values():
-                request = QNetworkRequest(QUrl(source))
-                request.setTransferTimeout(_LOGO_TRANSFER_TIMEOUT_MS)
-                reply = self._manager.get(request)
-                assert reply is not None  # QNetworkAccessManager.get always returns a reply
-                self._inflight[reply] = source
-            fallback = self._fallback_logo(fallback_text, self._theme_mode)
-            self._cache_put(source, fallback)
-            return fallback
-
-        path = Path(source).expanduser()
-        if path.exists():
-            pixmap = QPixmap(str(path))
-            if not pixmap.isNull():
-                scaled = self._scale_logo(pixmap)
-                self._cache_put(source, scaled)
-                return scaled
-
-        fallback = self._fallback_logo(fallback_text, self._theme_mode)
-        self._cache_put(source, fallback)
-        return fallback
-
-    def _cache_put(self, source: str, pixmap: QPixmap) -> None:
-        self._cache[source] = pixmap
-        self._cache.move_to_end(source)
-        while len(self._cache) > _LOGO_CACHE_MAX_ENTRIES:
-            self._cache.popitem(last=False)
-
-    def _on_reply_finished(self, reply: QNetworkReply) -> None:
-        # Key by the string that was requested (not reply.url(), which redirects or
-        # normalisation can change) so the cached fallback is replaced and the list view,
-        # which tracks rows by channel.logo, is notified.
-        source = self._inflight.pop(reply, None)
-        if source is not None and reply.error() == QNetworkReply.NetworkError.NoError:
-            payload = reply.readAll().data()
-            pixmap = QPixmap()
-            if pixmap.loadFromData(payload):
-                scaled = self._scale_logo(pixmap)
-                self._cache_put(source, scaled)
-                self.logo_loaded.emit(source, scaled)
-        reply.deleteLater()
-
-    @staticmethod
-    def _scale_logo(pixmap: QPixmap) -> QPixmap:
-        return pixmap.scaled(
-            42,
-            42,
-            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-
-    @staticmethod
-    def _fallback_logo(text: str, mode: str = "dark") -> QPixmap:
-        size = 42
-        pixmap = QPixmap(size, size)
-        pixmap.fill(Qt.GlobalColor.transparent)
-
-        seed = max(1, sum(ord(char) for char in text))
-        hue = seed % 360
-        background = QColor.fromHsl(hue, 130, 108)
-        foreground = Themes.color(mode, "text")
-
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        path = QPainterPath()
-        path.addRoundedRect(0, 0, size, size, 12, 12)
-        painter.fillPath(path, background)
-        painter.setPen(foreground)
-        font = painter.font()
-        font.setBold(True)
-        font.setPointSize(14)
-        painter.setFont(font)
-        painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, (text[:1] or "?").upper())
-        painter.end()
-        return pixmap
+def _unsaved_source(identity: str) -> str:
+    """What to call a source that is not in the library, without the secrets its address may hold."""
+    kind, separator, rest = identity.partition("::")
+    if kind == "file":
+        return Path(rest).name
+    if kind == "xtream":
+        return redact_url(rest.split("::", 1)[0])  # the server only; the user name is private
+    return redact_url(rest if separator else identity) or "active"
 
 
 class CollectionStateWidget(QFrame):
@@ -163,12 +68,14 @@ class CollectionStateWidget(QFrame):
         layout.addStretch(1)
 
         self.title_label = QLabel(title)
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
         self.title_label.setObjectName("state_title")
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.title_label.setWordWrap(True)
         layout.addWidget(self.title_label)
 
         self.detail_label = QLabel(detail)
+        self.detail_label.setTextFormat(Qt.TextFormat.PlainText)
         self.detail_label.setObjectName("state_detail")
         self.detail_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.detail_label.setWordWrap(True)
@@ -196,12 +103,13 @@ class LeftPanel(QFrame):
     """Guide panel: channel/favorite/recent collections with search and filters."""
 
     manage_sources_requested = pyqtSignal()
+    clear_filters_requested = pyqtSignal()
 
     def __init__(self):
         super().__init__()
         self.setObjectName("library_panel")
         self.setFrameStyle(QFrame.Shape.NoFrame)
-        self.setMinimumWidth(340)
+        self.setMinimumWidth(_MIN_WIDTH)
         self._logo_provider = ChannelLogoProvider(self)
         self._collection_views: dict[QWidget, tuple[QStackedWidget, CollectionStateWidget]] = {}
         self._channel_program_resolver: Callable[[list[Channel]], dict[str, Program]] | None = None
@@ -226,6 +134,11 @@ class LeftPanel(QFrame):
         self.channel_list.visible_channels_changed.connect(self._schedule_visible_program_refresh)
         self.favorites_list = ChannelListView(self._logo_provider)
         self.recent_list = ChannelListView(self._logo_provider)
+        self.channel_list.setAccessibleName("Channels")
+        self.favorites_list.setAccessibleName("Favorite channels")
+        self.recent_list.setAccessibleName("Recent channels")
+        self.favorites_list.visible_channels_changed.connect(self._schedule_visible_program_refresh)
+        self.recent_list.visible_channels_changed.connect(self._schedule_visible_program_refresh)
 
         self.tabs.addTab(self._build_channels_page(), "Channels")
         self.tabs.addTab(
@@ -257,17 +170,29 @@ class LeftPanel(QFrame):
             pinned_texts=("All",),
         )
         self.category_combo.setPlaceholderText("Category")
+        self.category_combo.setAccessibleName("Category")
+        self.category_combo.popup_list.setAccessibleName("Categories")
         controls.addWidget(self.category_combo, stretch=2)
 
-        self.sort_combo = QComboBox()
+        self.sort_combo = WheelSafeComboBox()
         for label, value in SORT_OPTIONS:
             self.sort_combo.addItem(label, value)
+        self.sort_combo.setAccessibleName("Sort channels")
         controls.addWidget(self.sort_combo, stretch=1)
         layout.addLayout(controls)
 
         self.search_current_group_checkbox = QCheckBox("Search within category")
         self.search_current_group_checkbox.setChecked(True)
-        layout.addWidget(self.search_current_group_checkbox)
+        # The count shares the checkbox's row, so showing or changing it moves nothing.
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(self.search_current_group_checkbox)
+        filter_row.addStretch(1)
+        self.count_label = QLabel()
+        self.count_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.count_label.setObjectName("state_detail")
+        self.count_label.setAccessibleName("Channel count")
+        filter_row.addWidget(self.count_label)
+        layout.addLayout(filter_row)
 
         layout.addWidget(
             self._wrap_collection(
@@ -294,7 +219,7 @@ class LeftPanel(QFrame):
 
         stacked = QStackedWidget()
         state = CollectionStateWidget(title, detail, action_label)
-        state.action_requested.connect(self.manage_sources_requested)
+        state.action_requested.connect(lambda: self._on_state_action(state))
         stacked.addWidget(widget)
         stacked.addWidget(state)
         layout.addWidget(stacked)
@@ -302,30 +227,26 @@ class LeftPanel(QFrame):
         stacked.setCurrentWidget(state)
         return container
 
+    def _on_state_action(self, state: CollectionStateWidget) -> None:
+        if state.action_button.text() == _CLEAR_FILTERS_LABEL:
+            self.clear_filters_requested.emit()
+        else:
+            self.manage_sources_requested.emit()
+
+    def _set_count(self, total: int | None) -> None:
+        text = "" if total is None else f"{total:,} channel{'' if total == 1 else 's'}"
+        self.count_label.setText(text)
+        self.count_label.setAccessibleName(text or "Channel count")
+
+    def current_list(self) -> ChannelListView:
+        """The list of the open tab."""
+        return (self.channel_list, self.favorites_list, self.recent_list)[self.tabs.currentIndex()]
+
     def focus_search(self) -> None:
         self.tabs.setCurrentIndex(0)
         self.search_bar.setFocus()
 
-    def add_channels(
-        self,
-        channels: list[Channel],
-        *,
-        current_programs: dict[str, Program] | None = None,
-        show_now_playing: bool = True,
-        favorites: set[tuple[str, str]] | None = None,
-        current_channel_key: tuple[str, str] | None = None,
-    ) -> None:
-        self.set_channel_results(
-            channels,
-            current_programs=current_programs,
-            show_now_playing=show_now_playing,
-            favorites=favorites,
-            current_channel_key=current_channel_key,
-            empty_title=_EMPTY_CHANNELS_TITLE,
-            empty_detail=_EMPTY_CHANNELS_DETAIL,
-        )
-
-    def set_channel_results(
+    def set_channel_results(  # noqa: PLR0913  (keyword-only options of one refill)
         self,
         channels: list[Channel],
         *,
@@ -338,15 +259,21 @@ class LeftPanel(QFrame):
         empty_detail: str = _EMPTY_CHANNELS_DETAIL,
         progress_callback: Callable[[int, int], None] | None = None,
         completion_callback: Callable[[], None] | None = None,
+        reveal_current: bool = False,
+        keep_scroll: bool = False,
     ) -> None:
         self.cancel_channel_population()
         favorites = favorites or set()
         current_programs = current_programs or {}
         total = len(channels)
+        self._set_count(total)
 
         if total == 0:
             self.channel_list.clear_channels()
-            self._set_collection_state(self.channel_list, empty_title, empty_detail)
+            filtered = self.search_bar.text().strip() or self.category_combo.currentIndex() > 0
+            self._set_collection_state(
+                self.channel_list, empty_title, empty_detail, _CLEAR_FILTERS_LABEL if filtered else ""
+            )
             if progress_callback:
                 progress_callback(0, 0)
             if completion_callback:
@@ -360,9 +287,10 @@ class LeftPanel(QFrame):
             favorite_keys=favorites,
             current_channel_key=current_channel_key,
             show_now_playing=show_now_playing,
+            keep_scroll=keep_scroll,
         )
         self.channel_list.update_current_programs(current_programs)
-        if current_channel_key:
+        if reveal_current:
             self.channel_list.select_channel_key(current_channel_key)
         self._schedule_visible_program_refresh()
         if progress_callback:
@@ -382,26 +310,26 @@ class LeftPanel(QFrame):
         current_programs: dict[str, Program] | None = None,
         show_now_playing: bool = True,
         current_channel_key: tuple[str, str] | None = None,
+        source_names: Mapping[str, str] | None = None,
     ) -> None:
-        current_programs = current_programs or {}
-        if not channels:
-            self.favorites_list.clear_channels()
-            self._set_collection_state(self.favorites_list, _EMPTY_FAVORITES_TITLE, _EMPTY_FAVORITES_DETAIL)
-            return
-
-        self._show_collection(self.favorites_list)
-        favorites_set = {channel.identity_key() for channel in channels}
-        meta_suffixes = {i: f"Source {Path(ch.playlist_path or 'active').name}" for i, ch in enumerate(channels)}
-        self.favorites_list.set_channels(
+        names = source_names or {}
+        meta_suffixes = {
+            i: f"Source {names.get(ch.playlist_path) or _unsaved_source(ch.playlist_path)}"
+            for i, ch in enumerate(channels)
+        }
+        self.favorites_list.channel_model.sync_channels(
             channels,
-            favorite_keys=favorites_set,
+            favorite_keys={channel.identity_key() for channel in channels},
             current_channel_key=current_channel_key,
             show_now_playing=show_now_playing,
             meta_suffixes=meta_suffixes,
         )
-        self.favorites_list.update_current_programs(current_programs)
-        if current_channel_key:
-            self.favorites_list.select_channel_key(current_channel_key)
+        if not channels:
+            self._set_collection_state(self.favorites_list, _EMPTY_FAVORITES_TITLE, _EMPTY_FAVORITES_DETAIL)
+            return
+
+        self._show_collection(self.favorites_list)
+        self.favorites_list.update_current_programs(current_programs or {})
 
     def add_recent_channels(
         self,
@@ -412,31 +340,29 @@ class LeftPanel(QFrame):
         favorites: set[tuple[str, str]] | None = None,
         current_channel_key: tuple[str, str] | None = None,
     ) -> None:
-        current_programs = current_programs or {}
-        if not channels:
-            self.recent_list.clear_channels()
-            self._set_collection_state(self.recent_list, _EMPTY_RECENT_TITLE, _EMPTY_RECENT_DETAIL)
-            return
-
-        self._show_collection(self.recent_list)
         meta_suffixes: dict[int, str] = {}
         for i, ch in enumerate(channels):
             if ch.last_played_at:
                 played_at = datetime.fromtimestamp(ch.last_played_at).strftime("%Y-%m-%d %H:%M")
                 meta_suffixes[i] = f"Last played {played_at}"
-        self.recent_list.set_channels(
+        self.recent_list.channel_model.sync_channels(
             channels,
             favorite_keys=favorites or set(),
             current_channel_key=current_channel_key,
             show_now_playing=show_now_playing,
             meta_suffixes=meta_suffixes,
         )
-        self.recent_list.update_current_programs(current_programs)
-        if current_channel_key:
-            self.recent_list.select_channel_key(current_channel_key)
+        if not channels:
+            self._set_collection_state(self.recent_list, _EMPTY_RECENT_TITLE, _EMPTY_RECENT_DETAIL)
+            return
+
+        self._show_collection(self.recent_list)
+        self.recent_list.update_current_programs(current_programs or {})
 
     def show_loading_state(self, target: str, title: str, detail: str, *, action_label: str = "") -> None:
         widget = self._widget_for_target(target)
+        if widget is self.channel_list:
+            self._set_count(None)
         self._set_collection_state(widget, title, detail, action_label)
 
     def set_sort_mode(self, mode: str) -> None:
@@ -444,14 +370,35 @@ class LeftPanel(QFrame):
         if index >= 0:
             self.sort_combo.setCurrentIndex(index)
 
-    def set_theme_mode(self, mode: str) -> None:
-        self._logo_provider.set_theme_mode(mode)
+    def set_theme_mode(self, mode: str, font_scale: float = 1.0) -> None:
+        # Wider for larger text, but never so wide that the player loses its room at the minimum size.
+        self.setMinimumWidth(min(round(_MIN_WIDTH * font_scale), _MAX_MIN_WIDTH))
         for view in (self.channel_list, self.favorites_list, self.recent_list):
-            view.set_theme_mode(mode)
+            view.set_theme_mode(mode, font_scale)
 
     def highlight_channel(self, channel: Channel) -> None:
+        self.set_current_channel(channel.identity_key())
         for view in (self.channel_list, self.favorites_list, self.recent_list):
             view.select_channel_key(channel.identity_key())
+
+    def set_current_channel(self, channel_key: tuple[str, str] | None) -> None:
+        """Move the PLAYING badge in all three lists."""
+        for view in (self.channel_list, self.favorites_list, self.recent_list):
+            view.channel_model.set_current_channel_key(channel_key)
+
+    def set_favorite_keys(self, favorite_keys: set[tuple[str, str]]) -> None:
+        for view in (self.channel_list, self.favorites_list, self.recent_list):
+            view.channel_model.set_favorite_keys(favorite_keys)
+
+    def update_guide(self, resolver: Callable[[list[Channel]], dict[str, Program]], show_now_playing: bool) -> None:
+        """Show a new guide, or show or hide programmes, without refilling the lists."""
+        self._channel_program_resolver = resolver if show_now_playing else None
+        for view in (self.channel_list, self.favorites_list, self.recent_list):
+            view.channel_model.reset_programs(show_now_playing)
+        # The channel list can be huge, so only what is on screen is looked up.
+        self.channel_list.refresh_visible_programs(resolver)
+        for view in (self.favorites_list, self.recent_list):
+            view.update_current_programs(resolver(view.channel_model.channels()))
 
     def _widget_for_target(self, target: str) -> QWidget:
         mapping = {
@@ -476,10 +423,10 @@ class LeftPanel(QFrame):
         self._channel_program_timer.start(75)
 
     def _refresh_visible_channel_programs(self) -> None:
-        if self._channel_program_resolver is None:
-            return
-        visible_channels = self.channel_list.visible_channels()
-        if not visible_channels:
-            return
-        programs = self._channel_program_resolver(visible_channels)
-        self.channel_list.update_current_programs(programs)
+        if self._channel_program_resolver is not None:
+            self.refresh_visible_programs(self._channel_program_resolver)
+
+    def refresh_visible_programs(self, resolver: Callable[[list[Channel]], dict[str, Program]]) -> None:
+        """Bring the rows on screen up to date; ended programmes disappear. Other tabs catch up when opened."""
+        views = (self.channel_list, self.favorites_list, self.recent_list)  # in tab order
+        views[self.tabs.currentIndex()].refresh_visible_programs(resolver)

@@ -98,6 +98,10 @@ Current tests cover:
 - theme tokens (painter-safe colors), channel row painting, and main-window/dialog layout invariants such as no clipping or overlap, elision, and empty-state actions (`tests/test_ui_theme.py`, `tests/test_ui_layout.py`)
 - startup and VLC-unavailable dialog behavior
 
+### Headless display
+
+Tests use `QT_QPA_PLATFORM=offscreen`. To check real windows on Linux without touching your screen, run the app under `kwin_wayland --virtual --width W --height H --xwayland --exit-with-session <script>`, inside `dbus-run-session` with a bare session bus (a config with no service directories, so no portals or wallet start). Unset `DISPLAY` and `WAYLAND_DISPLAY`, use a temporary `HOME`, and give it a short `XDG_RUNTIME_DIR` (socket paths are length-limited). The script should set `QT_QPA_PLATFORM=xcb`.
+
 CI runs lint and tests on pull requests and on pushes to `main` (`.github/workflows/lint.yml` and `.github/workflows/tests.yml`). The lint workflow runs `ruff check`, `ruff format --check`, and `mypy`; the mypy step is a blocking error-count ratchet that fails when the count exceeds `MYPY_MAX_ERRORS` (currently 0, so any new mypy error fails CI; never raise it).
 
 ## Debugging Tips

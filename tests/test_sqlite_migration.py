@@ -182,6 +182,69 @@ def test_favorites_migration_failure_rolls_back_and_next_start_retries(tmp_path)
     assert "favorites_legacy" not in _tables(db_path)
 
 
+def _make_interrupted_upgrade_db(db_path) -> None:
+    """A database where an old version renamed its tables and died before copying them back."""
+    SQLiteConnection(db_path=db_path)
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE favorites_legacy (id INTEGER PRIMARY KEY, name TEXT, url TEXT, group_name TEXT,
+                                       logo TEXT, epg_id TEXT);
+        INSERT INTO favorites_legacy (name, url) VALUES ('Lost', 'http://f.example/lost');
+        INSERT INTO favorites_legacy (name, url) VALUES ('Old copy', 'http://f.example/again');
+        INSERT INTO favorites (name, url, playlist_path) VALUES ('Again', 'http://f.example/again', 'url::x');
+        CREATE TABLE playlists_legacy (id INTEGER PRIMARY KEY, name TEXT, path TEXT, is_url BOOLEAN);
+        INSERT INTO playlists_legacy (name, path, is_url) VALUES ('Stranded', 'http://l.example/a', 1);
+        INSERT INTO playlists_legacy (name, path, is_url) VALUES ('Stale', 'http://l.example/b', 1);
+        INSERT INTO playlists (name, source_type, path, source_identity)
+            VALUES ('Current', 'url', 'http://l.example/b', 'url::http://l.example/b');
+        """
+    )
+    conn.close()
+
+
+def _library(db_path) -> tuple[list[str], list[str]]:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        return (
+            sorted(row[0] for row in conn.execute("SELECT name FROM favorites")),
+            sorted(row[0] for row in conn.execute("SELECT name FROM playlists")),
+        )
+    finally:
+        conn.close()
+
+
+def test_leftover_legacy_tables_are_imported_once_and_dropped(tmp_path):
+    db_path = tmp_path / "interrupted.sqlite"
+    _make_interrupted_upgrade_db(db_path)
+
+    for _ in range(2):
+        SQLiteConnection(db_path=db_path)
+        assert _library(db_path) == (["Again", "Lost"], ["Current", "Stranded"])
+        assert not {"favorites_legacy", "playlists_legacy"} & _tables(db_path)
+
+
+def test_failed_leftover_import_keeps_everything_for_the_next_start(tmp_path, caplog):
+    db_path = tmp_path / "interrupted-fail.sqlite"
+    _make_interrupted_upgrade_db(db_path)
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TRIGGER broken BEFORE INSERT ON playlists BEGIN SELECT RAISE(ABORT, 'injected'); END")
+    conn.commit()
+
+    with caplog.at_level(logging.WARNING):
+        SQLiteConnection(db_path=db_path)
+
+    assert "interrupted upgrade" in caplog.text
+    assert _library(db_path) == (["Again"], ["Current"])
+    assert {"favorites_legacy", "playlists_legacy"} <= _tables(db_path)
+
+    conn.execute("DROP TRIGGER broken")
+    conn.commit()
+    conn.close()
+    SQLiteConnection(db_path=db_path)
+    assert _library(db_path) == (["Again", "Lost"], ["Current", "Stranded"])
+
+
 def test_runtime_connections_apply_pragmas_and_busy_timeout(tmp_path):
     connection = SQLiteConnection(db_path=tmp_path / "pragmas.sqlite")
 

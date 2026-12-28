@@ -13,7 +13,7 @@ class FavoritesRepository:
 
     def add_favorite(self, channel: Channel) -> bool:
         try:
-            with self.db.get_connection() as conn:
+            with self.db.transaction() as conn:
                 conn.execute(
                     """INSERT OR REPLACE INTO favorites
                        (name, url, playlist_path, group_name, logo, epg_id)
@@ -29,19 +29,19 @@ class FavoritesRepository:
                 )
             return True
         except Exception as exc:
-            logger.error("Failed to add favorite %s: %s", channel.name, exc)
+            logger.error("Failed to add favorite %.80s: %s", channel.name, exc)
             raise RepositoryError("Failed to add favorite") from exc
 
     def remove_favorite(self, channel: Channel) -> bool:
         try:
-            with self.db.get_connection() as conn:
+            with self.db.transaction() as conn:
                 conn.execute(
                     "DELETE FROM favorites WHERE url = ? AND playlist_path = ?",
                     (channel.url, channel.playlist_path or ""),
                 )
             return True
         except Exception as exc:
-            logger.error("Failed to remove favorite %s: %s", channel.name, exc)
+            logger.error("Failed to remove favorite %.80s: %s", channel.name, exc)
             raise RepositoryError("Failed to remove favorite") from exc
 
     def get_favorites(self) -> list[Channel]:
@@ -53,9 +53,9 @@ class FavoritesRepository:
                         name=row["name"],
                         url=row["url"],
                         playlist_path=row["playlist_path"] or "",
-                        group=row["group_name"],
-                        logo=row["logo"],
-                        epg_id=row["epg_id"],
+                        group=row["group_name"] or "",
+                        logo=row["logo"] or "",
+                        epg_id=row["epg_id"] or "",
                     )
                     for row in cursor.fetchall()
                 ]
@@ -72,5 +72,5 @@ class FavoritesRepository:
                 )
                 return cursor.fetchone() is not None
         except Exception as exc:
-            logger.error("Failed to check favorite %s: %s", channel.name, exc)
+            logger.error("Failed to check favorite %.80s: %s", channel.name, exc)
             raise RepositoryError("Failed to check favorite") from exc

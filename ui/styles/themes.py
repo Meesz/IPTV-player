@@ -1,6 +1,10 @@
+from pathlib import Path
 from typing import ClassVar
 
-from PyQt6.QtGui import QColor
+from PyQt6.QtGui import QColor, QFont, QFontInfo
+
+_IMAGES = Path(__file__).parent / "images"
+_BASE_FONT_PIXELS = 13  # 10pt at 96 DPI; a smaller system font keeps the designed sizes
 
 
 def _qss_color(value: str) -> str:
@@ -34,17 +38,21 @@ class Themes:
         "hairline_strong": "#333940",
         "text": "#E7E9EC",
         "muted": "#98A1AB",
-        "faint": "#6B747E",
+        "faint": "#8F98A2",
         "accent": "#2CC7B0",
         "accent_hover": "#43D8C2",
         "accent_text": "#04201C",
         "accent_soft": "#133431",
         "row_hover": "#1A1E23",
-        "live": "#F0484E",
+        "live": "#FF6A70",
         "warning": "#E9B04F",
         "error": "#F06A6F",
         "success": "#4CC38A",
         "overlay": "#E00A0C0E",
+        # Mid grey in both themes: black and white transparent logos each reach 4.5:1 on it.
+        "logo_tile": "#767676",
+        # On the video surface, which is black in both themes.
+        "video_text": "#98A1AB",
     }
 
     _LIGHT: ClassVar[dict[str, str]] = {
@@ -56,26 +64,20 @@ class Themes:
         "hairline_strong": "#CBD0D6",
         "text": "#15181C",
         "muted": "#5B6570",
-        "faint": "#8A939C",
-        "accent": "#0F7A6C",
-        "accent_hover": "#0B6A5E",
+        "faint": "#606973",
+        "accent": "#0D6C60",
+        "accent_hover": "#0A5A50",
         "accent_text": "#FFFFFF",
         "accent_soft": "#DCF1ED",
         "row_hover": "#EEF0F3",
-        "live": "#D92D33",
-        "warning": "#9A6412",
-        "error": "#C2343C",
-        "success": "#1D7A4E",
+        "live": "#BC2228",
+        "warning": "#84540C",
+        "error": "#B02C34",
+        "success": "#17663F",
         "overlay": "#E6F3F4F6",
+        "logo_tile": "#767676",
+        "video_text": "#98A1AB",
     }
-
-    @classmethod
-    def get_dark_theme(cls) -> str:
-        return cls._build_theme(cls._DARK)
-
-    @classmethod
-    def get_light_theme(cls) -> str:
-        return cls._build_theme(cls._LIGHT)
 
     @classmethod
     def tokens(cls, mode: str) -> dict:
@@ -90,10 +92,23 @@ class Themes:
         return color
 
     @staticmethod
-    def _build_theme(tokens: dict[str, str]) -> str:
+    def font_scale(font: QFont) -> float:
+        """How much larger than usual the system font is; never below 1, the designed size."""
+        return max(1.0, QFontInfo(font).pixelSize() / _BASE_FONT_PIXELS)
+
+    @classmethod
+    def stylesheet(cls, mode: str, scale: float = 1.0) -> str:
+        return cls._build_theme(cls.tokens(mode), "light" if mode == "light" else "dark", scale)
+
+    @staticmethod
+    def _build_theme(tokens: dict[str, str], mode: str, scale: float) -> str:
         values = {key: _qss_color(value) for key, value in tokens.items()}
         for tone in ("accent", "success", "warning", "error", "live"):
             values[f"{tone}_tint"] = _tint(tokens[tone], 38)
+        for size in (11, 12, 13, 14, 16, 18, 20):
+            values[f"font_{size}"] = f"{round(size * scale)}px"
+        for image in ("chevron", "check"):
+            values[f"{image}_image"] = (_IMAGES / f"{image}-{mode}.svg").as_posix()
         return """
             QMainWindow#main_window {{
                 background-color: {bg};
@@ -107,7 +122,7 @@ class Themes:
 
             QWidget {{
                 color: {text};
-                font-size: 13px;
+                font-size: {font_13};
                 background: transparent;
             }}
 
@@ -254,39 +269,39 @@ class Themes:
 
             /* Typography: 18px titles, 11px overline headings, 12px meta. */
             QLabel#dialog_title {{
-                font-size: 18px;
+                font-size: {font_18};
                 font-weight: 600;
                 color: {text};
             }}
 
             QLabel#busy_title {{
-                font-size: 16px;
+                font-size: {font_16};
                 font-weight: 600;
                 color: {text};
             }}
 
             QLabel#playlist_detail_value {{
-                font-size: 13px;
+                font-size: {font_13};
                 color: {text};
                 padding: 0;
             }}
 
             QLabel#panel_heading {{
-                font-size: 11px;
+                font-size: {font_11};
                 font-weight: 600;
                 color: {muted};
                 padding: 0;
             }}
 
             QLabel#player_channel_title {{
-                font-size: 20px;
+                font-size: {font_20};
                 font-weight: 600;
                 color: {text};
                 padding: 0;
             }}
 
             QLabel#player_program_title {{
-                font-size: 13px;
+                font-size: {font_13};
                 font-weight: 600;
                 color: {text};
                 padding: 0;
@@ -298,7 +313,7 @@ class Themes:
             QLabel#state_detail,
             QLabel#playlist_feedback,
             QLabel#busy_detail {{
-                font-size: 12px;
+                font-size: {font_12};
                 color: {muted};
                 padding: 0;
             }}
@@ -317,7 +332,7 @@ class Themes:
                 border: none;
                 border-radius: 6px;
                 padding: 3px 8px;
-                font-size: 12px;
+                font-size: {font_12};
                 font-weight: 600;
             }}
 
@@ -367,6 +382,7 @@ class Themes:
                 color: {text};
                 selection-background-color: {accent_soft};
                 selection-color: {text};
+                placeholder-text-color: {muted};
             }}
 
             QLineEdit:hover,
@@ -388,8 +404,16 @@ class Themes:
             }}
 
             QComboBox::drop-down {{
+                subcontrol-origin: padding;
+                subcontrol-position: center right;
                 border: none;
                 width: 24px;
+            }}
+
+            QComboBox::down-arrow {{
+                image: url("{chevron_image}");
+                width: 10px;
+                height: 10px;
             }}
 
             QComboBox QAbstractItemView {{
@@ -515,9 +539,15 @@ class Themes:
                 border: 1px solid {hairline};
             }}
 
-            QPushButton:focus,
-            QPushButton[accent="true"]:focus {{
+            QPushButton:focus {{
                 border: 1px solid {accent};
+            }}
+
+            /* An accent ring would vanish into the accent fill; the padding keeps the size. */
+            QPushButton[accent="true"]:focus {{
+                border: 2px solid {text};
+                padding: 0 13px;
+                min-height: 28px;
             }}
 
             QPushButton:checked:focus,
@@ -545,6 +575,7 @@ class Themes:
             QCheckBox::indicator:checked {{
                 background-color: {accent};
                 border: 1px solid {accent};
+                image: url("{check_image}");
             }}
 
             QCheckBox:focus {{
@@ -641,8 +672,8 @@ class Themes:
             }}
 
             QLabel#player_placeholder {{
-                color: {muted};
-                font-size: 14px;
+                color: {video_text};
+                font-size: {font_14};
                 font-weight: 600;
                 padding: 16px 16px 48px 16px;
             }}

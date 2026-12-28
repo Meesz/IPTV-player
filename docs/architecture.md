@@ -40,11 +40,15 @@ URL playlist downloads (`PlaylistService._download_with_retries`) make up to thr
 
 The playlist manager's **Test Source** probe runs as a cooperatively cancellable background task: closing the dialog or starting another probe cancels it, and late results are dropped instead of being applied to a row.
 
+Loading keeps the current list and playback until the new source has loaded; a failed or cancelled load leaves them in place. The Playlist Manager saves on every way of closing. If the active source's connection was edited, its old list is replaced by a reload, or dropped if that fails. Removing a source deletes its favorites and history. After an M3U load, saved favorites and history whose stream URL changed move to the one channel with the same name and group (`infra/db/source_data.py`); no row is deleted or merged. A row in the way of such a move, whose own name is no longer listed at its URL, is parked: only its URL gains an `#unlisted` fragment, so it plays nothing until its name is listed once again. Xtream stream URLs are rebuilt from the account instead.
+
 ## EPG Flow
 
-EPG sources are XMLTV files or URLs. URL loads download to a temporary XML/XML.GZ file, then reuse the file parser. Parsed programs are stored in SQLite (`epg_data`) and kept in memory for the active session. `EPGService` answers lookups from memory for channels loaded this session and otherwise falls back to `EPGRepository`, so a guide loaded in an earlier run is still shown after restart. `EPGRepository.save_all` replaces `epg_data` in one transaction and checks cancellation between 10,000-row insert chunks and before commit; a cancelled or superseded load rolls back, keeps the previous cache, and releases the SQLite write lock early so the newer load is not blocked past the 5 s busy timeout. Manual file/URL guides are never re-downloaded automatically; only an explicit load or **Refresh Last Source** reloads them.
+EPG sources are XMLTV files or URLs. URL loads download to a temporary XML/XML.GZ file, then reuse the file parser. Parsed programs are stored in SQLite (`epg_data`) and kept in memory for the active session. `EPGService` answers lookups from memory for channels loaded this session and otherwise falls back to `EPGRepository`, so a guide loaded in an earlier run is still shown after restart. `EPGRepository.save_all` fills a staging table and then swaps it in, recording the guide's owner with it; cancellation is checked between steps, and a cancelled or failed load drops the staging table and keeps the previous cache. Manual file/URL guides are never re-downloaded automatically; only an explicit load or **Refresh Last Source** reloads them.
 
-Xtream provider guides: after an Xtream playlist finishes rendering, `MainWindow._auto_load_xtream_epg` loads `XtreamCredentials.epg_url()` (`<server>/xmltv.php?username=...&password=...`) through `EPGController.load_epg_xtream`, unless a manual `last_epg_path`/`last_epg_url` is set. That URL carries the password, so the controller reports the source identity as `last_loaded_source`, and settings store only `last_epg_xtream_identity` (never the URL). On a playlist load, the guide is not downloaded again while the same source's cache is under 12 hours old (`last_epg_loaded_at`); there is no background timer. **Refresh Last Source** (when no manual guide is set) and **Load guide** with an empty field also fall back to the active Xtream source, without the freshness check.
+Source guides: after a playlist finishes rendering, `MainWindow._auto_load_provider_guide` loads the source's own guide unless a manual `last_epg_path`/`last_epg_url` is set: for M3U the first HTTP(S) `url-tvg` address, for Xtream `XtreamCredentials.epg_url()` (`<server>/xmltv.php?username=...&password=...`). That URL carries the password, so the controller reports the source identity as `last_loaded_source`, and settings store only `last_epg_xtream_identity` (never the URL). On a playlist load, the guide is not downloaded again while the same source's cache is under 12 hours old (`last_epg_loaded_at`); there is no background timer. **Refresh Last Source** (when no manual guide is set) and **Load guide** with an empty field also fall back to the active source's own guide, without the freshness check.
+
+Addresses a source offers (logos, guides) follow `core/address_rule.py`: a source on a public host may not make the app contact private or local addresses, except its own host, on any redirect hop. Local playlist files and sources on private addresses are not restricted, only local playlists may name local logo files (never network shares), and typed addresses are not checked. DNS rebinding is not covered (no address pinning).
 
 Program times are normalized to timezone-aware UTC datetimes. UI display converts times to the local timezone when rendering channel rows.
 
@@ -57,9 +61,9 @@ Program times are normalized to timezone-aware UTC datetimes. UI display convert
 
 ## Channel Logos
 
-`ChannelLogoProvider` (`ui/widgets/left_panel.py`) loads channel logos for the list delegate. HTTP(S) logo URLs are fetched asynchronously with Qt's `QNetworkAccessManager` (10 s transfer timeout); other values are treated as local image paths. A generated placeholder is shown while loading or on failure. Scaled pixmaps are kept in an in-memory LRU cache of 500 entries, which is cleared on theme change; nothing is cached on disk.
+`ChannelLogoProvider` (`ui/widgets/logo_provider.py`) loads logos for the visible rows only, with Qt's `QNetworkAccessManager` (at most 8 at once, 10 s transfer timeout, 30 s overall, 2 MB, 5 redirects). Only raster formats up to 3072x3072 pixels are decoded. A letter tile is shown while loading or on failure; failures are retried later. Pixmaps are cached in memory only (500 entries).
 
-This is the one network path that runs in the widget layer instead of a service. It is not covered by `core/limits.py` or `read_bounded`.
+This is the one network path that runs in the widget layer instead of a service; it has its own limits rather than `core/limits.py`.
 
 ## Download Limits
 
@@ -110,7 +114,9 @@ Platform embedding behavior:
 
 `set_xwindow` only works with an X11 window id, so on Linux it is called only when the Qt platform is `xcb`. On Wayland sessions with XWayland (`DISPLAY` set), `app/main.py` requests `QT_QPA_PLATFORM=xcb;wayland` before creating `QApplication` unless the variable is already set. VLC renders into a dedicated, childless native `VideoSurface` that Qt never paints; status text lives on a separate message page, and `PlayerWidget` switches to the video page only once VLC reports a video output (`MediaPlayerVout`). `bind_video_output` takes the Qt platform name and returns `(embedded, message)`; when embedding is impossible, `PlayerWidget.play()` refuses with an error state instead of letting VLC open a detached window.
 
-Shutdown: `MainWindow.closeEvent` saves settings, then calls `PlayerWidget.shutdown`, cancels playlist and EPG loading, and waits up to 2 seconds (`QThreadPool.waitForDone`) for background tasks. `PlayerWidget.shutdown` is idempotent: it stops the reconnect timer, stops the VLC player, leaves fullscreen and hides/schedules deletion of the fullscreen window, then releases the VLC player. VLC errors during shutdown are logged by exception type only. Close can therefore wait briefly if a background task on the shared global pool is still inside a blocking download or backoff wait; an in-flight HTTP request is not aborted.
+Reliability: a watchdog treats a stream that does not start (15 s) or stops decoding (12 s) as failed; an ended or failed stream is reconnected up to five times with exponential delays. Starts in quick succession are debounced so zapping opens only the first and last channel. In fullscreen, mute, play, zapping and volume keys are forwarded to the main window.
+
+Shutdown: `MainWindow.closeEvent` reads the settings to keep, calls `PlayerWidget.shutdown`, cancels playlist and EPG loading, saves those settings, and then waits up to 2 seconds (`wait_for_background_tasks`) for background tasks. Loads run on private thread pools; the wait covers those and the global pool. `PlayerWidget.shutdown` is idempotent: it stops the reconnect timer, stops the VLC player, leaves fullscreen and hides/schedules deletion of the fullscreen window, then releases the VLC player. VLC errors during shutdown are logged by exception type only. Close can therefore wait briefly if a background task is still inside a blocking download or backoff wait; an in-flight HTTP request is not aborted.
 
 ## Error Handling
 
@@ -130,9 +136,9 @@ The app is local-first and has no server-side auth boundary. The main sensitive 
 - Passwords are stored in the local SQLite database for source reloads.
 - Settings store the active playlist by `PlaylistReference.source_identity` (`xtream::<server>::<user>::<output>`), which omits the password. `last_channel_url` stores the last played stream URL as-is; for Xtream that path contains the password, like the `playlists` table.
 - Xtream logging is designed to redact passwords and avoid logging raw credential URLs.
-- `app/main.py` installs `RedactingFormatter` (`core/redaction.py`) on both the console and rotating file log handlers. It applies `redact_text` to the whole formatted record, including chained tracebacks. It masks only query-style passwords and userinfo passwords; path-embedded Xtream stream passwords are not masked, so call sites must still not log channel URLs.
+- `app/main.py` installs `RedactingFormatter` (`core/redaction.py`) on both the console and rotating file log handlers. It applies `redact_text` to the whole formatted record, including chained tracebacks. It masks password, token and key query values, userinfo passwords and Xtream-style `/live|movie|series|playlist/<user>/<password>/` paths. Other path secrets are not recognised, so call sites must still not log channel URLs.
 - On POSIX, `SQLiteConnection` creates the data directory with mode 0700 and sets `database.db` (and `-wal`/`-shm` files when present) to 0600. The directory is chmod-ed only for the default `~/.simple_iptv` location, not for a caller-supplied parent. Failures to set modes are logged as warnings. The database is not encrypted, and no modes are changed on Windows.
-- Playlist and EPG URLs are passed through `core/redaction.py` (`redact_url`, `redact_text`, `redact_identity`) before they reach logs or error messages. This masks `password`/`passwd`/`pass`/`pwd` query values and basic-auth userinfo passwords. Xtream stream URLs carry credentials in the path (`/live/<user>/<password>/<id>`), so do not log channel URLs.
+- Playlist and EPG URLs are passed through `core/redaction.py` (`redact_url`, `redact_text`, `redact_identity`) before they reach logs or error messages. Xtream stream URLs carry credentials in the path (`/live/<user>/<password>/<id>`), so do not log channel URLs.
 
 Do not add logging that prints raw Xtream passwords, full authenticated URLs, or local database contents.
 
@@ -150,5 +156,5 @@ Do not add logging that prints raw Xtream passwords, full authenticated URLs, or
 - SQLite schema migrations are embedded in startup code rather than external migration files.
 - Xtream-compatible providers vary in response shape and transport behavior.
 - VLC embedding is platform-sensitive and may behave differently under Linux Wayland, macOS, and Windows setups. On Linux, playback needs the `xcb` Qt platform (XWayland on Wayland) and is refused otherwise.
-- Logo downloads run in the widget layer outside the bounded-download helpers, so a single logo response has no size limit.
+- The address rule does not pin DNS results.
 - Tests cover important seams, but there is no full app-level integration suite. CI runs pytest (Python 3.12 and 3.14, offscreen Qt), ruff, and blocking mypy (error-count ratchet at 0) on pull requests and pushes to `main`.

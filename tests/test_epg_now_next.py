@@ -132,7 +132,8 @@ def test_load_epg_from_path_populates_channels_and_serves_from_memory(tmp_path):
 
     service.load_epg_from_path(str(_write_xmltv(tmp_path)))
     # Wipe the DB cache: an answer can now only come from memory.
-    repository.clear()
+    with db.transaction() as conn:
+        conn.execute("DELETE FROM epg_data")
 
     assert service.loaded_channels == ["news.us"]
     assert service.get_program_for_channel("news.us", current_time=T11 + timedelta(minutes=5)).title == "Current show"

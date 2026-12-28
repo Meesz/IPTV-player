@@ -2,44 +2,34 @@
 
 import logging
 import re
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import urlparse
 
-_SECRET_KEYS = {"password", "passwd", "pass", "pwd"}
-_QUERY_SECRET_RE = re.compile(r"(?i)(password|passwd|pass|pwd)=[^&\s'\"]+")
-_USERINFO_SECRET_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^/\s:@]*:)[^@/\s]+(@)")
+# The short names need a non-letter before them so that e.g. "monkey=" is left alone.
+_QUERY_SECRET_RE = re.compile(r"(?i)(password|passwd|pass|pwd|token|api_?key|(?<![a-z])(?:auth|key))=[^&\s]+")
+# Anchored on "://": matching the scheme too would rescan long dotted text from every word.
+_USERINFO_SECRET_RE = re.compile(r"(://[^/\s:@]*:)[^@/\s]+(@)")
+# Xtream stream and playlist URLs carry the username and password as path segments.
+_XTREAM_PATH_RE = re.compile(r"(?i)(/(?:live|movie|series|playlist)/)[^/\s]+/[^/\s]+/")
+# urllib3 logs each request line at DEBUG, redirect targets included; the path may hold credentials.
+_REQUEST_LINE_RE = re.compile(r'"([A-Z]+) /\S+ (HTTP/[\d.]+)"')
 
 
 def redact_url(url: str) -> str:
-    """Mask a userinfo password and password-like query values in a URL.
+    """Reduce a source URL to scheme and host, with "/…" standing for anything else.
 
-    Scheme, host, port, path and other parameters are kept for diagnostics.
-    Returns the input unchanged when there is nothing to mask or it cannot be parsed.
+    Paths, queries and userinfo can all carry credentials. Text that is not a URL
+    only has recognisable secrets masked.
     """
     try:
         parsed = urlparse(url)
-        netloc = parsed.netloc
-        if parsed.password is not None:
-            host = parsed.hostname or ""
-            if parsed.port is not None:
-                host = f"{host}:{parsed.port}"
-            userinfo = parsed.username or ""
-            netloc = f"{userinfo}:***@{host}" if userinfo else f":***@{host}"
-
-        query = parsed.query
-        if query:
-            query = urlencode(
-                [
-                    (key, "***" if key.lower() in _SECRET_KEYS else value)
-                    for key, value in parse_qsl(query, keep_blank_values=True)
-                ]
-            )
-
-        if netloc == parsed.netloc and query == parsed.query:
-            return url
-        return urlunparse(parsed._replace(netloc=netloc, query=query))
+        if not parsed.scheme or not parsed.netloc:
+            return redact_text(url)
+        _ = parsed.port  # raises for a bad port, e.g. a "/" inside a userinfo password
     except ValueError:
-        # Unparseable (e.g. bad port): fall back to regex masking rather than echoing secrets.
-        return redact_text(url)
+        return "***"
+    host = parsed.netloc.rpartition("@")[2]
+    bare = f"{parsed.scheme}://{host}"
+    return url if url in (bare, f"{bare}/") else f"{bare}/…"
 
 
 def redact_identity(identity: str) -> str:
@@ -52,7 +42,9 @@ def redact_identity(identity: str) -> str:
 
 def redact_text(text: str) -> str:
     """Mask secrets embedded in free text such as ``requests`` exception strings."""
-    masked = _QUERY_SECRET_RE.sub(r"\1=***", str(text))
+    masked = _REQUEST_LINE_RE.sub(r'"\1 /… \2"', str(text))
+    masked = _QUERY_SECRET_RE.sub(r"\1=***", masked)
+    masked = _XTREAM_PATH_RE.sub(r"\1***/***/", masked)
     return _USERINFO_SECRET_RE.sub(r"\1***\2", masked)
 
 

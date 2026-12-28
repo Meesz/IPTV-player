@@ -19,22 +19,22 @@ class FavoritesController(QObject):
     def add_favorite(self, channel: Channel) -> bool:
         try:
             result = self.service.add_favorite(channel)
-            self.changed.emit()
-            return result
-        except Exception as exc:
-            logger.exception("Failed to add favorite %r", channel.name)
-            self.error_occurred.emit(str(exc))
+        except Exception:
+            logger.exception("Failed to add favorite %.80r", channel.name)
+            self.error_occurred.emit("Could not add this channel to your favorites. Try again in a moment.")
             return False
+        self.changed.emit()
+        return result
 
     def remove_favorite(self, channel: Channel) -> bool:
         try:
             result = self.service.remove_favorite(channel)
-            self.changed.emit()
-            return result
-        except Exception as exc:
-            logger.exception("Failed to remove favorite %r", channel.name)
-            self.error_occurred.emit(str(exc))
+        except Exception:
+            logger.exception("Failed to remove favorite %.80r", channel.name)
+            self.error_occurred.emit("Could not remove this channel from your favorites. Try again in a moment.")
             return False
+        self.changed.emit()
+        return result
 
     def is_favorite(self, channel: Channel) -> bool:
         return self.service.is_favorite(channel)
