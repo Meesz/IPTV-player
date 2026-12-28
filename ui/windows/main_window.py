@@ -186,10 +186,11 @@ class MainWindow(QMainWindow):
         self.epg_controller.loading_finished.connect(self._on_epg_loading_finished)
 
         self.favorites_controller.changed.connect(self._refresh_favorites)
-        self.favorites_controller.error_occurred.connect(self._on_error)
+        self.favorites_controller.error_occurred.connect(self._on_save_error)
 
         self.history_controller.changed.connect(self._refresh_recent_channels)
-        self.history_controller.error_occurred.connect(self._on_error)
+        self.history_controller.error_occurred.connect(self._on_save_error)
+        self.settings_controller.error_occurred.connect(self._on_save_error)
 
         self.menu_bar.playlist_manager_action.triggered.connect(self._open_playlist_manager)
         self.left_panel.manage_sources_requested.connect(self._open_playlist_manager)
@@ -588,7 +589,7 @@ class MainWindow(QMainWindow):
         upcoming = self.epg_controller.get_upcoming_programs(channel_id)
         epg_widget = self.right_panel.epg_widget
         if not program and not upcoming:
-            if self.epg_controller.loaded_channel_count == 0:
+            if not self.epg_controller.has_guide():
                 epg_widget.set_empty_state(
                     "No guide loaded",
                     "Load an XMLTV guide from the EPG menu or the header field.",
@@ -870,6 +871,10 @@ class MainWindow(QMainWindow):
             self._sync_playback_chip()
         self.loading_overlay.hide()
         self._set_main_interaction_enabled(True)
+        self.show_notification(message, NotificationType.ERROR)
+
+    def _on_save_error(self, message: str) -> None:
+        # A failed save must not disturb a load or render that is in progress, unlike _on_error.
         self.show_notification(message, NotificationType.ERROR)
 
     def show_notification(

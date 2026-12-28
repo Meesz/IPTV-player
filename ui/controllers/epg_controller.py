@@ -51,6 +51,9 @@ class EPGController(QObject):
             return []
         return self.service.get_upcoming_programs(channel_id)
 
+    def has_guide(self) -> bool:
+        return self.service.has_guide()
+
     @property
     def loaded_channel_count(self) -> int:
         return len(self.service.loaded_channels)

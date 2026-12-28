@@ -70,7 +70,7 @@ def test_controller_error_shown_to_user_is_also_logged(qapp, caplog):
     with caplog.at_level(logging.ERROR, logger="ui.controllers.favorites_controller"):
         assert controller.add_favorite(channel) is False
 
-    assert errors == ["database is locked"]
+    assert errors == ["Could not add this channel to your favorites. Try again in a moment."]
     (record,) = caplog.records
     assert "News One" in record.getMessage()
     assert record.exc_info is not None

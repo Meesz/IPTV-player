@@ -11,16 +11,22 @@
 """
 
 import re
+import sqlite3
+import threading
+import time
 from concurrent.futures import CancelledError
 from datetime import UTC, datetime
 
 import pytest
 
-from core.errors import ParsingError
-from core.models import EPGChannel, Program
+from core.errors import ParsingError, RepositoryError
+from core.models import EPGChannel, Program, Settings
 from core.services.epg_service import EPGService
+from core.services.settings_service import SettingsService
 from infra.db.epg_repository import EPGRepository
+from infra.db.settings_repository import SettingsRepository
 from infra.db.sqlite_connection import SQLiteConnection
+from ui.controllers.settings_controller import SettingsController
 
 _NOW = datetime(2026, 4, 1, 10, 30, tzinfo=UTC)
 _AIRING = Program(
@@ -245,3 +251,257 @@ def test_save_all_stops_inserting_once_cancelled(tmp_path, monkeypatch):
     assert checks == 3
     assert repository.get_current_program("a", current_time=_NOW) is not None
     assert repository.get_current_program("ch0", current_time=_NOW) is None
+
+
+def _guide(title: str, *channels: str) -> dict[str, list[Program]]:
+    program = Program(title=title, start_time=_AIRING.start_time, end_time=_AIRING.end_time)
+    return {channel: [program] for channel in channels}
+
+
+def _titles(db: SQLiteConnection, *channels: str) -> list[str | None]:
+    repository = EPGRepository(db)
+    found = (repository.get_current_program(channel, current_time=_NOW) for channel in channels)
+    return [program.title if program else None for program in found]
+
+
+def _staging_tables(db: SQLiteConnection) -> list[str]:
+    with db.get_connection() as conn:
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE name GLOB 'epg_staging_*' AND type = 'table'")
+        return [row[0] for row in rows]
+
+
+def _saved_guide(tmp_path, monkeypatch) -> tuple[SQLiteConnection, EPGRepository]:
+    monkeypatch.setattr("infra.db.epg_repository.SAVE_CHUNK_ROWS", 1)
+    db = SQLiteConnection(db_path=tmp_path / "epg.sqlite")
+    repository = EPGRepository(db)
+    repository.save_all(_guide("Old", "a", "b", "c"))
+    return db, repository
+
+
+@pytest.mark.parametrize(
+    "denied",
+    [sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_INSERT, sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_ALTER_TABLE],
+)
+def test_save_failing_at_any_stage_keeps_the_old_guide(tmp_path, monkeypatch, denied):
+    db, repository = _saved_guide(tmp_path, monkeypatch)
+    original = SQLiteConnection._apply_connection_pragmas
+
+    def deny(action, first, *_details):
+        # Dropping the staging table afterwards must still work, so only epg_data is protected.
+        blocked = action == denied and (action != sqlite3.SQLITE_DROP_TABLE or first == "epg_data")
+        return sqlite3.SQLITE_DENY if blocked else sqlite3.SQLITE_OK
+
+    def pragmas(conn):
+        original(conn)
+        conn.set_authorizer(deny)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(SQLiteConnection, "_apply_connection_pragmas", staticmethod(pragmas))
+        with pytest.raises(RepositoryError):
+            repository.save_all(_guide("New", "a", "b", "c"))
+
+    assert _titles(db, "a", "b", "c") == ["Old"] * 3
+    assert _staging_tables(db) == []
+
+
+@pytest.mark.parametrize("check", [1, 2, 3, 4])  # before each of three chunks, then at the swap
+def test_cancelling_at_any_stage_keeps_the_old_guide(tmp_path, monkeypatch, caplog, check):
+    db, repository = _saved_guide(tmp_path, monkeypatch)
+    seen: list[list[str | None]] = []
+
+    def cancelled() -> bool:
+        if len(seen) + 1 < 4:  # the swap holds the write lock; reading is exercised before it
+            seen.append(_titles(db, "a", "b", "c"))
+        else:
+            seen.append([])
+        return len(seen) == check
+
+    with pytest.raises(CancelledError):
+        repository.save_all(_guide("New", "a", "b", "c"), cancel_callback=cancelled)
+
+    assert all(titles in ([], ["Old"] * 3) for titles in seen)
+    assert _titles(db, "a", "b", "c") == ["Old"] * 3
+    assert _staging_tables(db) == []
+    assert "Database error" not in caplog.text
+
+
+@pytest.mark.parametrize("first_is_cancelled", [False, True])
+def test_overlapping_saves_never_mix_rows(tmp_path, monkeypatch, first_is_cancelled):
+    db, repository = _saved_guide(tmp_path, monkeypatch)
+    checks = 0
+
+    def overlap() -> bool:
+        nonlocal checks
+        checks += 1
+        if checks == 2:  # the first save is half-way through
+            repository.save_all(_guide("Second", "a", "b", "x"))
+            assert _titles(db, "a", "b", "c", "x") == ["Second", "Second", None, "Second"]
+        return first_is_cancelled and checks > 2
+
+    if first_is_cancelled:
+        with pytest.raises(CancelledError):
+            repository.save_all(_guide("First", "a", "b", "c"), cancel_callback=overlap)
+        expected = ["Second", "Second", None, "Second"]
+    else:
+        repository.save_all(_guide("First", "a", "b", "c"), cancel_callback=overlap)
+        expected = ["First", "First", "First", None]
+
+    assert _titles(db, "a", "b", "c", "x") == expected
+    assert _staging_tables(db) == []
+
+
+def test_unfinished_save_is_removed_at_startup(tmp_path, monkeypatch):
+    db, _repository = _saved_guide(tmp_path, monkeypatch)
+    with db.get_connection() as conn:
+        conn.execute("CREATE TABLE epg_staging_crashed (channel_id TEXT)")
+
+    restarted = SQLiteConnection(db_path=db.db_path)
+
+    assert _staging_tables(restarted) == []
+    assert _titles(restarted, "a") == ["Old"]
+
+
+def test_settings_and_rebinds_are_written_while_a_guide_save_is_running(tmp_path, monkeypatch):
+    monkeypatch.setattr("infra.db.sqlite_connection.BUSY_TIMEOUT_SECONDS", 0.05)
+    db, repository = _saved_guide(tmp_path, monkeypatch)
+    settings = SettingsRepository(db)
+    writes = 0
+
+    def write_between_chunks() -> bool:
+        nonlocal writes
+        if writes < 3:  # not at the swap, which holds the write lock itself
+            writes += 1
+            settings.save_setting("volume", str(writes))
+            with db.transaction() as conn:  # what a source rebind takes
+                conn.execute("DELETE FROM recent_channels")
+        return False
+
+    repository.save_all(_guide("New", "a", "b", "c"), cancel_callback=write_between_chunks)
+
+    assert settings.get_setting("volume") == "3"
+    assert _titles(db, "a") == ["New"]
+
+
+def test_waiting_writer_goes_before_the_next_step_of_a_save(tmp_path):
+    db = SQLiteConnection(db_path=tmp_path / "epg.sqlite")
+    order: list[str] = []
+
+    def write() -> None:
+        with db.transaction():
+            order.append("writer")
+
+    writer = threading.Thread(target=write)
+    with db.get_connection() as conn:
+        with db.bulk_step(conn):
+            writer.start()
+            while not db._write_turns._waiting:
+                time.sleep(0.001)
+        with db.bulk_step(conn):
+            order.append("save")
+    writer.join()
+
+    assert order == ["writer", "save"]
+
+
+def test_has_programs_sees_a_cache_from_an_earlier_session(tmp_path, monkeypatch):
+    db, _repository = _saved_guide(tmp_path, monkeypatch)
+
+    assert EPGService(EPGRepository(db)).has_guide() is True
+    assert EPGService(EPGRepository(SQLiteConnection(db_path=tmp_path / "none.sqlite"))).has_guide() is False
+
+
+def _settings_parts(tmp_path) -> tuple[SQLiteConnection, SettingsRepository]:
+    db = SQLiteConnection(db_path=tmp_path / "settings.sqlite")
+    return db, SettingsRepository(db)
+
+
+def _fail_writes(db: SQLiteConnection, key: str = "") -> None:
+    condition = f"WHEN NEW.key = '{key}'" if key else ""
+    with db.get_connection() as conn:
+        conn.execute(
+            f"CREATE TRIGGER fail_writes BEFORE INSERT ON settings {condition} BEGIN SELECT RAISE(ABORT, 'full'); END"
+        )
+
+
+def _allow_writes(db: SQLiteConnection) -> None:
+    with db.get_connection() as conn:
+        conn.execute("DROP TRIGGER fail_writes")
+
+
+def test_failed_setting_write_is_kept_reported_once_and_retried(qapp, tmp_path):
+    db, repository = _settings_parts(tmp_path)
+    controller = SettingsController(SettingsService(repository))
+    errors: list[str] = []
+    controller.error_occurred.connect(errors.append)
+    _fail_writes(db, "theme")
+
+    controller.save_settings({"volume": 30, "theme": "light"})
+    controller.save_setting("search_text", "news")
+
+    assert controller.get_setting("volume") == 30
+    assert controller.get_setting("search_text") == "news"
+    assert len(errors) == 1
+    assert repository.get_setting("volume") == "100"  # one batch: nothing was written
+
+    _allow_writes(db)
+    controller.save_setting("is_muted", True)
+
+    saved = [repository.get_setting(key) for key in ("volume", "theme", "search_text", "is_muted")]
+    assert saved == ["30", "light", "news", "True"]
+
+    _fail_writes(db)
+    controller.save_setting("volume", 5)
+    assert len(errors) == 2
+
+
+def test_one_bad_setting_leaves_the_others_and_is_not_overwritten(tmp_path):
+    _db, repository = _settings_parts(tmp_path)
+    bad = {"window_width": "wide", "splitter_sizes": "a,b", "show_now_playing_in_list": "maybe", "active_tab_index": ""}
+    repository.save_settings({**bad, "volume": None, "theme": "light", "window_height": "900"})  # type: ignore[dict-item]
+
+    settings = SettingsService(repository).settings
+
+    defaults = Settings.defaults()
+    assert (settings.theme, settings.window_height) == ("light", 900)
+    assert settings.volume == defaults.volume
+    assert settings.window_width == defaults.window_width
+    assert settings.splitter_sizes == defaults.splitter_sizes
+    assert settings.show_now_playing_in_list is True
+    assert settings.active_tab_index == 0
+    assert {key: repository.get_setting(key) for key in bad} == bad
+
+
+def test_defaults_are_not_written_back_after_a_failed_read(tmp_path, monkeypatch):
+    _db, repository = _settings_parts(tmp_path)
+    saved = {"theme": "light", "epg_url": "http://guide.example/g.xml", "search_text": "news"}
+    repository.save_settings(saved)
+
+    def unreadable():
+        raise RepositoryError("unreadable")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(repository, "get_all", unreadable)
+        service = SettingsService(repository)
+    # What closing the window writes from a UI that only ever saw defaults.
+    service.save_settings({"theme": "dark", "search_text": "", "selected_category": "All", "volume": 40})
+
+    assert {key: repository.get_setting(key) for key in saved} == saved
+    assert repository.get_setting("volume") == "40"
+
+
+def test_reload_keeps_unsaved_values_except_those_rewritten_elsewhere(tmp_path):
+    db, repository = _settings_parts(tmp_path)
+    service = SettingsService(repository)
+    _fail_writes(db)
+    with pytest.raises(RepositoryError):
+        service.save_settings({"volume": 20, "last_channel_url": "http://host.example/old"})
+    _allow_writes(db)
+    repository.save_setting("last_channel_url", "http://host.example/rebound")  # a source rebind
+
+    service.reload()
+
+    assert service.settings.volume == 20
+    assert service.settings.last_channel_url == "http://host.example/rebound"
+    service.save_setting("search_text", "x")
+    assert repository.get_setting("volume") == "20"
+    assert repository.get_setting("last_channel_url") == "http://host.example/rebound"

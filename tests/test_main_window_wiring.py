@@ -5,15 +5,17 @@ favourite toggle, close -> UI state persisted and restart restore (docs/archive/
 """
 
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from PyQt6.QtCore import QEvent
 
 from app import main as app_main
-from core.models import Channel, Playlist, PlaylistReference, PlaylistSourceType, XtreamCredentials
+from core.models import Channel, Playlist, PlaylistReference, PlaylistSourceType, Program, XtreamCredentials
 from core.services.epg_service import EPGService
 from core.services.settings_service import SettingsService
+from infra.db.epg_repository import EPGRepository
 from infra.db.favorites_repository import FavoritesRepository
 from infra.db.history_repository import HistoryRepository
 from infra.db.playlist_repository import PlaylistRepository
@@ -200,6 +202,39 @@ def test_favorite_button_toggles_current_channel(qapp, loaded_window, db_path):
     window.right_panel.favorite_button.click()
     qapp.processEvents()
     assert favorites.is_favorite(channel) is False
+
+
+def test_failed_saves_while_playing_show_toasts_and_keep_playing(
+    qapp, loaded_window, db_path, played_urls, monkeypatch
+):
+    shown: list[str] = []
+    monkeypatch.setattr(loaded_window, "show_notification", lambda message, *_args, **_kwargs: shown.append(message))
+    with SQLiteConnection(db_path=db_path).get_connection() as conn:
+        for table in ("settings", "recent_channels", "favorites"):
+            conn.execute(f"CREATE TRIGGER fail_{table} BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'full'); END")
+
+    channel = _activate_first_channel(qapp, loaded_window)
+    loaded_window.right_panel.favorite_button.click()
+
+    assert played_urls == [channel.url]
+    assert [message.split(".")[0] for message in shown] == [
+        "Could not save your settings",
+        "Could not save this channel to your watch history",
+        "Could not add this channel to your favorites",
+    ]
+    assert not any(channel.url in message for message in shown)
+
+
+@pytest.mark.parametrize(("cached", "title"), [(True, "No guide data for this channel."), (False, "No guide loaded")])
+def test_guide_cached_before_restart_is_not_reported_as_missing(make_window, db_path, cached, title):
+    if cached:
+        program = Program("Old", datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 1, 1, tzinfo=UTC))
+        EPGRepository(SQLiteConnection(db_path=db_path)).save_all({"other": [program]})
+    window = make_window(db_path)
+
+    window._update_epg("missing")
+
+    assert window.right_panel.epg_widget.status_label.text().startswith(title)
 
 
 def test_closing_window_persists_ui_state(qapp, loaded_window, db_path):

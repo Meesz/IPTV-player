@@ -1,24 +1,44 @@
-from PyQt6.QtCore import QObject
+import logging
 
+from PyQt6.QtCore import QObject, pyqtSignal
+
+from core.errors import RepositoryError
 from core.models import PlaylistReference, PlaylistSourceType
 from core.services.settings_service import SettingsService
 
+logger = logging.getLogger(__name__)
+
+SAVE_FAILED_MESSAGE = (
+    "Could not save your settings. They are kept for now and will be saved with your next change; "
+    "check free disk space if this continues."
+)
+
 
 class SettingsController(QObject):
+    error_occurred = pyqtSignal(str)
+
     def __init__(self, settings_service: SettingsService):
         super().__init__()
         self.service = settings_service
+        self._failure_reported = False
 
     def get_setting(self, key: str, default=None):
         val = self.service.get_setting(key)
         return val if val is not None else default
 
     def save_settings(self, settings: dict[str, object]) -> None:
-        for key, value in settings.items():
-            self.service.save_setting(key, value)
+        try:
+            self.service.save_settings(settings)
+        except RepositoryError as exc:
+            logger.warning("Settings not saved yet, will retry: %s", exc)
+            if not self._failure_reported:
+                self._failure_reported = True
+                self.error_occurred.emit(SAVE_FAILED_MESSAGE)
+        else:
+            self._failure_reported = False
 
     def save_setting(self, key: str, value):
-        self.service.save_setting(key, value)
+        self.save_settings({key: value})
 
     def reload(self) -> None:
         self.service.reload()

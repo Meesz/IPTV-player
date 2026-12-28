@@ -135,6 +135,10 @@ class EPGService:
             current_time=current_time,
         )
 
+    def has_guide(self) -> bool:
+        """Whether a guide is loaded now or cached from an earlier session."""
+        return bool(self._channels) or self.repository.has_programs()
+
     @property
     def loaded_channels(self) -> list[str]:
         return sorted(self._channels.keys())

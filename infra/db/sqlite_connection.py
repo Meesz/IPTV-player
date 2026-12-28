@@ -1,6 +1,7 @@
 import logging
 import os
 import sqlite3
+import threading
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -31,6 +32,50 @@ CREATE TABLE playlists (
 _CREATE_PLAYLISTS_INDEX_SQL = "CREATE UNIQUE INDEX ux_playlists_source_identity ON playlists (source_identity)"
 
 
+# A guide save fills one of these and renames it to epg_data when it is complete.
+EPG_STAGING_PREFIX = "epg_staging_"
+# The primary key is the only index the lookups need, and it travels with a renamed table.
+EPG_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS {table} (
+    channel_id TEXT,
+    start_time INTEGER,
+    end_time INTEGER,
+    title TEXT,
+    description TEXT,
+    PRIMARY KEY (channel_id, start_time)
+)
+"""
+
+
+class _WriteTurns:
+    """In-process queue for the write lock: a bulk step never starts while anyone else waits.
+
+    SQLite's busy handler polls with growing sleeps, so a job that reacquires the lock
+    straight after each commit can starve every other writer.
+    """
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._busy = False
+        self._waiting = 0
+
+    @contextmanager
+    def take(self, *, bulk: bool = False) -> Generator[None, None, None]:
+        with self._condition:
+            self._waiting += not bulk
+            try:
+                self._condition.wait_for(lambda: not self._busy and not (bulk and self._waiting))
+            finally:
+                self._waiting -= not bulk
+            self._busy = True
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._busy = False
+                self._condition.notify_all()
+
+
 @contextmanager
 def _atomic(conn: sqlite3.Connection) -> Generator[None, None, None]:
     """Run statements in one explicit transaction; roll back and re-raise on error.
@@ -56,6 +101,7 @@ class SQLiteConnection:
             self.db_path = Path.home() / ".simple_iptv" / "database.db"
         else:
             self.db_path = db_path
+        self._write_turns = _WriteTurns()
 
         posix = os.name == "posix"
         if posix:
@@ -104,9 +150,21 @@ class SQLiteConnection:
     @contextmanager
     def transaction(self) -> Generator[sqlite3.Connection, None, None]:
         """A connection holding the write lock: everything inside commits together or not at all."""
-        with self.get_connection() as conn:
+        with self._write_turns.take(), self.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             yield conn
+
+    @contextmanager
+    def bulk_step(self, conn: sqlite3.Connection) -> Generator[None, None, None]:
+        """One short transaction of a long write job; other ``transaction()`` callers go first."""
+        with self._write_turns.take(bulk=True):
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
 
     @staticmethod
     def _apply_connection_pragmas(conn: sqlite3.Connection) -> None:
@@ -128,17 +186,6 @@ class SQLiteConnection:
                         key TEXT PRIMARY KEY,
                         value TEXT
                     );
-
-                    CREATE TABLE IF NOT EXISTS epg_data (
-                        channel_id TEXT,
-                        start_time INTEGER,
-                        end_time INTEGER,
-                        title TEXT,
-                        description TEXT,
-                        PRIMARY KEY (channel_id, start_time)
-                    );
-                    CREATE INDEX IF NOT EXISTS ix_epg_channel_time
-                        ON epg_data (channel_id, start_time, end_time);
 
                     CREATE TABLE IF NOT EXISTS favorites (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -190,13 +237,25 @@ class SQLiteConnection:
                     INSERT OR IGNORE INTO settings (key, value) VALUES ('left_panel_visible', 'true');
                 """
                 )
+                conn.execute(EPG_TABLE_SQL.format(table="epg_data"))
                 self._ensure_playlists_table(conn)
                 self._ensure_favorites_table(conn)
                 self._import_leftover_tables(conn)
+                self._drop_leftover_guide_staging(conn)
                 logger.info("Database initialized successfully")
         except Exception as e:
             logger.error(f"Failed to initialize database: {e}")
             raise
+
+    @staticmethod
+    def _drop_leftover_guide_staging(conn: sqlite3.Connection) -> None:
+        """Free the space of a guide save that never finished (crash or forced exit)."""
+        try:
+            query = "SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB ?"
+            for row in conn.execute(query, (f"{EPG_STAGING_PREFIX}*",)).fetchall():
+                conn.execute(f'DROP TABLE "{row["name"]}"')
+        except sqlite3.Error as exc:
+            logger.warning("Could not remove an unfinished guide save: %s", exc)
 
     @staticmethod
     def _ensure_favorites_table(conn: sqlite3.Connection) -> None:

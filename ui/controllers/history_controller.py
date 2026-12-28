@@ -19,10 +19,14 @@ class HistoryController(QObject):
     def record_channel(self, channel: Channel, playlist_path: str) -> None:
         try:
             self.service.record_channel(channel, playlist_path)
-            self.changed.emit()
-        except Exception as exc:
+        except Exception:
             logger.exception("Failed to record %r in watch history", channel.name)
-            self.error_occurred.emit(str(exc))
+            self.error_occurred.emit(
+                "Could not save this channel to your watch history. Playback is not affected; "
+                "check free disk space if this continues."
+            )
+        else:
+            self.changed.emit()
 
     def get_recent_channels(self, limit: int = 12) -> list[Channel]:
         return self.service.get_recent_channels(limit=limit)
