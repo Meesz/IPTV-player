@@ -134,7 +134,7 @@ def test_event_handler_emits_vout_count(qapp, monkeypatch):
     monkeypatch.setattr(VLCBackend, "get_vlc", classmethod(lambda cls: MagicMock()))
     handler = MediaEventHandler(MagicMock())
     counts: list[int] = []
-    handler.video_output_changed.connect(counts.append)
+    handler.vlc_event.connect(lambda _generation, _kind, value: counts.append(int(value)))
 
     handler._on_vout(SimpleNamespace(u=SimpleNamespace(new_count=1)))
     handler._on_vout(SimpleNamespace(u=SimpleNamespace(new_count=0)))

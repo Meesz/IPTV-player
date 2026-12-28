@@ -125,13 +125,16 @@ def test_player_reconnects_with_backoff_until_cap_then_gives_up(player):
     assert media_new.call_count == 1 + player.max_reconnect_attempts
 
 
-def test_player_reconnect_budget_resets_once_stream_plays(player):
+def test_player_reconnect_budget_resets_once_stream_stays_up(player):
     player.play(SECRET_STREAM_URL)
     player._handle_playback_error("Media playback failed")
     player.reconnect_timer.timeout.emit()
     assert player.reconnect_attempts == 1
 
     player._on_media_playing()
+    player.player.get_time.side_effect = range(10)
+    for _ in range(10):
+        player.watchdog_timer.timeout.emit()
     player._handle_playback_error("Media playback failed")
 
     assert player.reconnect_attempts == 1

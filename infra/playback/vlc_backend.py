@@ -38,6 +38,10 @@ class VLCBackend:
                 cls._vlc = vlc
                 # Add some default options?
                 cls._instance = cls._vlc.Instance()
+                if cls._instance is None:
+                    error_msg = "VLC could not be started. Reinstall VLC (including its plugins), then restart the app."
+                    logger.error(error_msg)
+                    return False, error_msg
                 return True, None
             except ImportError as e:
                 error_msg = f"Failed to import VLC: {e!s}"

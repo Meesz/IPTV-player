@@ -562,7 +562,7 @@ class MainWindow(QMainWindow):
         logger.info("Playing channel %r (group %r, epg id %r)", channel.name, channel.group, channel.epg_id)
         self._current_channel = channel
         self.left_panel.highlight_channel(channel)
-        self.right_panel.player_widget.play(channel.url)
+        self._start_player(channel)
         self._refresh_favorite_button()
         self.settings_controller.save_settings(
             {
@@ -573,6 +573,17 @@ class MainWindow(QMainWindow):
         if self._active_playlist_path:
             self.history_controller.record_channel(channel, self._active_playlist_path)
         self._update_epg(channel.epg_id)
+
+    def _start_player(self, channel: Channel) -> None:
+        # Favorites and history rows do not store the HTTP headers; the loaded playlist has them.
+        source = channel
+        if not (channel.http_user_agent or channel.http_referrer):
+            playlist = self._current_playlist()
+            if playlist and channel.playlist_path in ("", self._active_playlist_path):
+                source = playlist.get_channel_by_url(channel.url) or channel
+        self.right_panel.player_widget.play(
+            channel.url, user_agent=source.http_user_agent, referrer=source.http_referrer
+        )
 
     @staticmethod
     def _extract_channel(payload) -> Channel | None:
@@ -620,7 +631,7 @@ class MainWindow(QMainWindow):
 
     def _on_play_button(self) -> None:
         if self._current_channel:
-            self.right_panel.player_widget.play(self._current_channel.url)
+            self._start_player(self._current_channel)
             return
         if self.right_panel.player_widget.current_url:
             self.right_panel.player_widget.play(self.right_panel.player_widget.current_url)
@@ -921,11 +932,7 @@ class MainWindow(QMainWindow):
 
     def _settings_snapshot(self) -> dict[str, object]:
         player_widget = self.right_panel.player_widget
-        is_muted = (
-            player_widget.player.audio_get_mute()
-            if getattr(player_widget, "vlc_available", False) and player_widget.player is not None
-            else False
-        )
+        is_muted = player_widget.is_muted()
         return {
             "theme": self._theme,
             "window_width": self.width(),
