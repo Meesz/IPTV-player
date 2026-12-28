@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 from PyQt6.QtCore import (
     QAbstractListModel,
@@ -146,6 +146,20 @@ class ChannelListModel(QAbstractListModel):
                 index,
                 [self.SubtitleRole, self.MetaRole],
             )
+
+    def replace_programs(self, first_row: int, channels: list[Channel], programs: dict[str, Program]) -> None:
+        """Set the programmes of consecutive rows; a channel missing from ``programs`` has none now."""
+        for channel in channels:
+            if program := programs.get(channel.epg_id):
+                self._programs_by_epg_id[channel.epg_id] = program
+            else:
+                self._programs_by_epg_id.pop(channel.epg_id, None)
+        # One data-only signal for the block: no reset, so scroll position and selection stay.
+        self.dataChanged.emit(
+            self.index(first_row),
+            self.index(first_row + len(channels) - 1),
+            [self.SubtitleRole, self.MetaRole],
+        )
 
     def notify_logo_changed(self, source: str) -> None:
         for row in self._rows_by_logo_source.get(source, []):
@@ -444,6 +458,15 @@ class ChannelListView(QListView):
         self.setCurrentIndex(index)
         self.scrollTo(index, QListView.ScrollHint.PositionAtCenter)
 
+    def refresh_visible_programs(self, resolver: Callable[[list[Channel]], dict[str, Program]]) -> None:
+        channels = self.visible_channels()
+        if channels:
+            self._model.replace_programs(self._first_visible_row(), channels, resolver(channels))
+
+    def _first_visible_row(self) -> int:
+        top_index = self.indexAt(QPoint(8, 8))
+        return top_index.row() if top_index.isValid() else 0
+
     def visible_channels(self) -> list[Channel]:
         row_count = self._model.rowCount()
         if row_count == 0:
@@ -451,10 +474,9 @@ class ChannelListView(QListView):
 
         viewport = self.viewport()
         assert viewport is not None  # item views always have a viewport
-        top_index = self.indexAt(QPoint(8, 8))
         bottom_index = self.indexAt(QPoint(8, max(8, viewport.height() - 8)))
 
-        start_row = top_index.row() if top_index.isValid() else 0
+        start_row = self._first_visible_row()
         if bottom_index.isValid():
             end_row = bottom_index.row()
         else:

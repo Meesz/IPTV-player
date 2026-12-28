@@ -6,6 +6,7 @@ from PyQt6.QtCore import QObject, pyqtSignal
 
 from core.errors import RepositoryError, ValidationError
 from core.models import Playlist, PlaylistReference, PlaylistSourceType
+from core.redaction import redact_text
 from core.services.playlist_service import PlaylistService
 from ui.controllers.background_tasks import BackgroundTask, create_background_task, create_task_pool
 
@@ -15,6 +16,7 @@ logger = logging.getLogger(__name__)
 class PlaylistController(QObject):
     playlist_loaded = pyqtSignal(Playlist)
     error_occurred = pyqtSignal(str)
+    load_failed = pyqtSignal(str)  # the load itself failed; error_occurred follows with the same message
     save_failed = pyqtSignal(str)
     loading_started = pyqtSignal()
     loading_progress = pyqtSignal(str)
@@ -29,12 +31,14 @@ class PlaylistController(QObject):
         self._task_sequence = 0
         self._cancelled_task_ids: set[int] = set()
         self._workers: dict[int, BackgroundTask] = {}
+        self._loading_source: tuple[PlaylistReference | str, bool] = ("", False)
 
     def load_playlist(self, source: PlaylistReference | str, is_url: bool = False):
         self.cancel_loading(emit_signal=True)
         self._task_sequence += 1
         task_id = self._task_sequence
         self._active_task_id = task_id
+        self._loading_source = (source, is_url)
 
         self.loading_started.emit()
         self.loading_progress.emit("Loading playlist source")
@@ -88,6 +92,30 @@ class PlaylistController(QObject):
         self._active_task_id = None
         if emit_signal:
             self.loading_cancelled.emit()
+
+    def cancel_by_user(self) -> None:
+        """Cancel the running load on the user's request and note that on its saved entry."""
+        if self._active_task_id is None:
+            return
+        self._record_load_failure("Loading was cancelled.")
+        self.cancel_loading(emit_signal=True)
+
+    def _record_load_failure(self, message: str) -> None:
+        source, is_url = self._loading_source
+        try:
+            saved = self.service.get_saved_playlist(source, is_url=is_url)
+            if saved is None:
+                return
+            self.service.update_playlist_metadata(
+                saved,
+                channel_count=saved.channel_count,
+                last_loaded_at=saved.last_loaded_at,
+                last_status="error",
+                last_error=redact_text(message),
+            )
+        except Exception as exc:
+            # The failure itself is already shown; only its note in the library is lost.
+            logger.warning("Could not save the status of a failed load: %s", type(exc).__name__)
 
     def save_playlist_reference(self, reference: PlaylistReference | str, is_url: bool | None = None) -> None:
         try:
@@ -225,6 +253,8 @@ class PlaylistController(QObject):
     def _on_task_failed(self, task_id: int, message: str) -> None:
         if not self._is_active_task(task_id):
             return
+        self._record_load_failure(message)
+        self.load_failed.emit(message)
         self.error_occurred.emit(message)
 
     def _on_task_finished(self, task_id: int) -> None:

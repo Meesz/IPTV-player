@@ -228,9 +228,11 @@ class Settings:
     last_epg_path: str = ""
     last_epg_url: str = ""
     last_epg_loaded_at: str = ""
+    # Source whose own guide (Xtream or url-tvg) is cached; empty for a guide the user configured.
     last_epg_xtream_identity: str = ""
     window_width: int = 1280
     window_height: int = 720
+    window_geometry: str = ""  # base64 of Qt's saveGeometry; width/height are the fallback
     play_on_single_click: bool = False
     show_now_playing_in_list: bool = True
     search_current_category_only: bool = True

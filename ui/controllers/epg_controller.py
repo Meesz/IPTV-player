@@ -34,12 +34,20 @@ class EPGController(QObject):
 
     def load_epg_xtream(self, credentials: XtreamCredentials, source_identity: str) -> bool:
         """Load the provider's xmltv.php guide without remembering the credentialed URL."""
+        return self.load_epg_provider(credentials.epg_url(), source_identity)
+
+    def load_epg_provider(self, url: str, source_identity: str) -> bool:
+        """Load the guide a source itself offers; it is remembered by that source, not by its address."""
         return self._start_load(
             self.service.load_epg_from_url,
-            credentials.epg_url(),
+            url,
             is_url=True,
             xtream_identity=source_identity,
         )
+
+    @property
+    def is_loading(self) -> bool:
+        return self._active_task_id is not None
 
     def get_current_program(self, channel_id: str) -> Program | None:
         if not channel_id:

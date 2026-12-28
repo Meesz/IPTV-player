@@ -226,6 +226,8 @@ class LeftPanel(QFrame):
         self.channel_list.visible_channels_changed.connect(self._schedule_visible_program_refresh)
         self.favorites_list = ChannelListView(self._logo_provider)
         self.recent_list = ChannelListView(self._logo_provider)
+        self.favorites_list.visible_channels_changed.connect(self._schedule_visible_program_refresh)
+        self.recent_list.visible_channels_changed.connect(self._schedule_visible_program_refresh)
 
         self.tabs.addTab(self._build_channels_page(), "Channels")
         self.tabs.addTab(
@@ -476,10 +478,10 @@ class LeftPanel(QFrame):
         self._channel_program_timer.start(75)
 
     def _refresh_visible_channel_programs(self) -> None:
-        if self._channel_program_resolver is None:
-            return
-        visible_channels = self.channel_list.visible_channels()
-        if not visible_channels:
-            return
-        programs = self._channel_program_resolver(visible_channels)
-        self.channel_list.update_current_programs(programs)
+        if self._channel_program_resolver is not None:
+            self.refresh_visible_programs(self._channel_program_resolver)
+
+    def refresh_visible_programs(self, resolver: Callable[[list[Channel]], dict[str, Program]]) -> None:
+        """Bring the rows on screen up to date; ended programmes disappear. Other tabs catch up when opened."""
+        views = (self.channel_list, self.favorites_list, self.recent_list)  # in tab order
+        views[self.tabs.currentIndex()].refresh_visible_programs(resolver)

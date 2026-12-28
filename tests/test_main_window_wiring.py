@@ -6,11 +6,14 @@ favourite toggle, close -> UI state persisted and restart restore (docs/archive/
 
 import logging
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from PyQt6.QtCore import QEvent
+from PyQt6.QtCore import QEvent, Qt
+from PyQt6.QtGui import QKeyEvent
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QLabel, QPushButton
 
 from app import main as app_main
 from core.errors import RepositoryError
@@ -26,6 +29,7 @@ from infra.db.sqlite_connection import SQLiteConnection
 from infra.playback.vlc_backend import VLCBackend
 from infra.providers.xtream_client import XtreamAuth, XtreamClient
 from ui.controllers.epg_controller import EPGController
+from ui.widgets.notification import NotificationType
 from ui.widgets.player_widget import PlayerWidget
 from ui.windows.main_window import MainWindow
 
@@ -66,7 +70,7 @@ def _wait_for_render(qapp, window: MainWindow) -> None:
         qapp,
         lambda: (
             window.playlist_controller.get_current_playlist() is not None
-            and not window._playlist_render_active
+            and window._load is None
             and window.left_panel.channel_list.channel_model.rowCount() > 0
         ),
     )
@@ -314,7 +318,7 @@ def test_failed_rebind_after_https_upgrade_keeps_the_old_entry_and_retries(
     assert _reload_settings(db_path).settings.last_playlist_identity == old.source_identity
 
     window.playlist_controller.load_playlist(old)
-    _pump_until(qapp, lambda: not window._playlist_render_active)
+    _pump_until(qapp, lambda: window._load is None)
 
     new_identity = "xtream::https://host.example::ann::ts"
     assert [item.source_identity for item in PlaylistRepository(db).get_playlists()] == [new_identity]
@@ -449,7 +453,7 @@ def test_xtream_epg_url_targets_xmltv_endpoint():
 
 def test_xtream_guide_auto_load_stores_no_password_in_settings(qapp, xtream_window, db_path):
     window = xtream_window
-    window._auto_load_xtream_epg()
+    window._auto_load_provider_guide()
     qapp.processEvents()
 
     assert window.requested_epg_urls == [
@@ -479,21 +483,21 @@ def test_playing_xtream_channel_stores_raw_stream_url_as_last_channel(qapp, xtre
 
 def test_xtream_guide_is_not_redownloaded_while_cache_is_fresh(qapp, xtream_window):
     window = xtream_window
-    window._auto_load_xtream_epg()
+    window._auto_load_provider_guide()
     qapp.processEvents()
-    window._auto_load_xtream_epg()
+    window._auto_load_provider_guide()
     qapp.processEvents()
     assert len(window.requested_epg_urls) == 1
 
     window.settings_controller.save_setting("last_epg_loaded_at", "2000-01-01 00:00")
-    window._auto_load_xtream_epg()
+    window._auto_load_provider_guide()
     qapp.processEvents()
     assert len(window.requested_epg_urls) == 2
 
 
 def test_switching_xtream_provider_loads_new_guide_despite_fresh_cache(qapp, xtream_window):
     window = xtream_window
-    window._auto_load_xtream_epg()
+    window._auto_load_provider_guide()
     qapp.processEvents()
     assert len(window.requested_epg_urls) == 1
 
@@ -506,7 +510,7 @@ def test_switching_xtream_provider_loads_new_guide_despite_fresh_cache(qapp, xtr
     window.playlist_controller.service.set_current_playlist(
         Playlist(name="Other Provider", source_path=other.source_identity, source_reference=other)
     )
-    window._auto_load_xtream_epg()
+    window._auto_load_provider_guide()
     qapp.processEvents()
 
     assert window.requested_epg_urls[1:] == ["http://other.example:8080/xmltv.php?username=bob&password=other-pass"]
@@ -516,7 +520,7 @@ def test_switching_xtream_provider_loads_new_guide_despite_fresh_cache(qapp, xtr
 def test_manual_guide_url_disables_xtream_auto_load(qapp, xtream_window):
     window = xtream_window
     window.settings_controller.save_setting("epg_url", "http://guide.example/epg.xml")
-    window._auto_load_xtream_epg()
+    window._auto_load_provider_guide()
     qapp.processEvents()
     assert window.requested_epg_urls == []
 
@@ -530,3 +534,432 @@ def test_refresh_and_empty_guide_field_fall_back_to_xtream_guide(qapp, xtream_wi
     qapp.processEvents()
     assert len(window.requested_epg_urls) == 2
     assert all("/xmltv.php?" in url for url in window.requested_epg_urls)
+
+
+class _HoldPool:
+    """Keeps background loads pending until the test runs them."""
+
+    def __init__(self):
+        self.workers = []
+
+    def start(self, worker) -> None:
+        self.workers.append(worker)
+
+    def run_next(self) -> None:
+        self.workers.pop(0).run()
+
+
+def _file_source(path: Path) -> PlaylistReference:
+    return PlaylistReference(name=path.name, path=str(path), source_type=PlaylistSourceType.FILE)
+
+
+def _playlist_state_text(window: MainWindow) -> str:
+    stacked, state = window.left_panel._collection_views[window.left_panel.channel_list]
+    if stacked.currentWidget() is window.left_panel.channel_list:
+        return ""
+    return " | ".join(label.text() for label in state.findChildren(QLabel))
+
+
+@pytest.fixture
+def held(loaded_window) -> _HoldPool:
+    pool = _HoldPool()
+    loaded_window.playlist_controller._thread_pool = pool
+    loaded_window.epg_controller._thread_pool = _HoldPool()
+    return pool
+
+
+@pytest.fixture
+def stops(loaded_window, monkeypatch) -> list[bool]:
+    stopped: list[bool] = []
+    monkeypatch.setattr(loaded_window.right_panel.player_widget, "stop", lambda: stopped.append(True))
+    return stopped
+
+
+@pytest.fixture
+def other_playlist_file(tmp_path) -> Path:
+    path = tmp_path / "other.m3u"
+    path.write_text("#EXTM3U\n#EXTINF:-1,Elsewhere\nhttp://streams.example/elsewhere\n", encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("source", ["guide", "favorites", "history"])
+def test_unrelated_errors_leave_the_playlist_load_alone(loaded_window, held, other_playlist_file, source):
+    window = loaded_window
+    window.playlist_controller.load_playlist(_file_source(other_playlist_file))
+    controller = {
+        "guide": window.epg_controller,
+        "favorites": window.favorites_controller,
+        "history": window.history_controller,
+    }[source]
+
+    controller.error_occurred.emit("Something else broke")
+
+    assert not window.loading_overlay.isHidden()
+    assert not window.left_panel.isEnabled()
+
+
+def test_playback_goes_on_until_a_different_source_has_loaded(qapp, loaded_window, held, stops, other_playlist_file):
+    window = loaded_window
+    channel = _activate_first_channel(qapp, window)
+    window.right_panel.player_widget.current_url = channel.url
+
+    window.playlist_controller.load_playlist(_file_source(other_playlist_file))
+    assert stops == []
+    assert window._current_channel == channel
+
+    held.run_next()
+    _pump_until(qapp, window.left_panel.isEnabled)
+
+    assert stops == [True]
+    assert window._current_channel is None
+    assert window.right_panel.player_widget.current_url is None
+    assert window.right_panel.current_stream_url == ""
+    assert not window.right_panel.favorite_button.isEnabled()
+    assert window.right_panel.channel_title_label.full_text() == "Ready to play"
+
+
+def test_reloading_the_same_source_keeps_playing(qapp, loaded_window, held, stops, playlist_file):
+    window = loaded_window
+    channel = _activate_first_channel(qapp, window)
+
+    window.playlist_controller.load_playlist(_file_source(playlist_file))
+    held.run_next()
+    _pump_until(qapp, window.left_panel.isEnabled)
+
+    assert stops == []
+    assert window._current_channel.url == channel.url
+    assert window.right_panel.current_stream_url == channel.url
+    assert window.right_panel.favorite_button.isEnabled()
+
+
+@pytest.mark.parametrize("change", ["https upgrade", "password change"])
+def test_a_provider_address_or_password_change_is_the_same_source(qapp, loaded_window, stops, change):
+    window = loaded_window
+    old = PlaylistReference(
+        name="Provider",
+        source_type=PlaylistSourceType.XTREAM,
+        xtream=XtreamCredentials("http://host.example", "ann", "pw"),
+    )
+    credentials = (
+        XtreamCredentials("https://host.example", "ann", "pw")
+        if change == "https upgrade"
+        else XtreamCredentials("http://host.example", "ann", "new")
+    )
+    new = PlaylistReference(name="Provider", source_type=PlaylistSourceType.XTREAM, xtream=credentials)
+    service = window.playlist_controller.service
+    service.set_current_playlist(Playlist(source_path=old.source_identity, source_reference=old))
+    window._active_playlist_path = old.source_identity
+    window._play_channel(
+        Channel(name="One", url="http://host.example/live/ann/pw/1.ts", playlist_path=old.source_identity)
+    )
+    window.playlist_controller.loading_started.emit()
+    playlist = Playlist(
+        source_path=new.source_identity,
+        source_reference=new,
+        replaced_reference=old if change == "https upgrade" else None,
+        channels=[
+            Channel(
+                name="One",
+                url=f"{credentials.server_url}/live/ann/{credentials.password}/1.ts",
+                playlist_path=new.source_identity,
+            )
+        ],
+    )
+    service.set_current_playlist(playlist)
+
+    window.playlist_controller.playlist_loaded.emit(playlist)
+    _pump_until(qapp, window.left_panel.isEnabled)
+
+    assert stops == []
+    assert window._current_channel == playlist.channels[0]
+
+
+@pytest.mark.parametrize("end", ["failed", "cancelled"])
+def test_abandoned_load_restores_the_previous_list_and_records_the_error(
+    qapp, loaded_window, held, stops, tmp_path, end
+):
+    window = loaded_window
+    chip = window.playlist_status_label.toolTip()
+    broken = _file_source(tmp_path / "gone.m3u")
+    window.playlist_controller.save_playlist_reference(broken)
+
+    window.playlist_controller.load_playlist(broken)
+    if end == "failed":
+        held.run_next()
+    else:
+        window.loading_overlay.cancel_button.click()
+
+    assert stops == []
+    assert window.loading_overlay.isHidden()
+    assert window.left_panel.isEnabled()
+    assert window.playlist_status_label.toolTip() == chip
+    assert _playlist_state_text(window) == ""
+    assert window.left_panel.channel_list.channel_model.rowCount() == 2
+    saved = window.playlist_controller.get_saved_playlist_by_identity(broken.source_identity)
+    assert saved.last_status == "error"
+    assert saved.last_error
+
+
+def test_failed_first_load_shows_the_reason_and_the_playlist_manager(make_window, db_path, tmp_path):
+    window = make_window(db_path)
+
+    window.playlist_controller.load_playlist(_file_source(tmp_path / "gone.m3u"))
+
+    text = _playlist_state_text(window)
+    assert "Could not load playlist" in text
+    assert "gone.m3u" in text
+    _, state = window.left_panel._collection_views[window.left_panel.channel_list]
+    assert any(button.text() == "Open Playlist Manager" for button in state.findChildren(QPushButton))
+    assert window.left_panel.isEnabled()
+
+
+def _guide(*entries: tuple[str, int, int]) -> dict[str, list[Program]]:
+    """Guide programmes as (title, start, end) in minutes from _NOON."""
+    return {
+        "news.one": [
+            Program(title, _NOON + timedelta(minutes=start), _NOON + timedelta(minutes=end))
+            for title, start, end in entries
+        ]
+    }
+
+
+_NOON = datetime(2026, 1, 1, 12, tzinfo=UTC)
+
+
+@pytest.fixture
+def clock(monkeypatch) -> list[datetime]:
+    now = [_NOON]
+    monkeypatch.setattr(EPGService, "_normalize_time", staticmethod(lambda _time: now[0]))
+    return now
+
+
+def _up_next(window: MainWindow) -> list[str]:
+    widget = window.right_panel.epg_widget.upcoming_list
+    return [widget.item(row).toolTip() for row in range(widget.count())]
+
+
+@pytest.mark.parametrize("end", ["failed", "cancelled"])
+def test_abandoned_guide_load_restores_chip_and_up_next(qapp, loaded_window, clock, end):
+    window = loaded_window
+    EPGRepository(SQLiteConnection(db_path=window.settings_controller.service.repository.db.db_path)).save_all(
+        _guide(("Now", -10, 10), ("Later", 10, 20))
+    )
+    window.settings_controller.save_setting("last_epg_loaded_at", "2026-01-01 11:00")
+    _activate_first_channel(qapp, window)
+    window._update_epg_status_label()
+    chip = window.epg_status_label.toolTip()
+    pool = window.epg_controller._thread_pool = _HoldPool()
+
+    window.epg_controller.load_epg_file("/nonexistent/guide.xml")
+    if end == "failed":
+        pool.run_next()
+    else:
+        window.epg_controller.cancel_loading(emit_signal=True)
+
+    assert window.epg_status_label.toolTip() == chip
+    assert _up_next(window) == ["Later"]
+
+
+def test_timer_advances_now_and_next_without_resetting_the_lists(qapp, loaded_window, clock):
+    window = loaded_window
+    EPGRepository(SQLiteConnection(db_path=window.settings_controller.service.repository.db.db_path)).save_all(
+        _guide(("First", -10, 10), ("Second", 10, 20))
+    )
+    window._refresh_channel_list()
+    channel = _activate_first_channel(qapp, window)
+    window.favorites_controller.add_favorite(channel)
+    lists = (window.left_panel.channel_list, window.left_panel.favorites_list, window.left_panel.recent_list)
+
+    def subtitles() -> list[str]:
+        """The news row of each list, opening its tab as a user would."""
+        texts = []
+        for tab, view in enumerate(lists):
+            window.left_panel.tabs.setCurrentIndex(tab)
+            model = view.channel_model
+            texts += [
+                model.data(model.index(row), model.SubtitleRole)
+                for row in range(model.rowCount())
+                if model.channel_at(row).url == NEWS_URL
+            ]
+        window.left_panel.tabs.setCurrentIndex(0)
+        return texts
+
+    window._now_next_timer.timeout.emit()
+    assert subtitles() == ["First"] * 3
+    resets: list[bool] = []
+    for view in lists:
+        view.channel_model.modelReset.connect(lambda: resets.append(True))
+
+    clock[0] = _NOON + timedelta(minutes=15)
+    window._now_next_timer.timeout.emit()
+
+    assert subtitles() == ["Second"] * 3
+    assert window.right_panel.program_title_label.full_text().startswith("Second")
+    assert _up_next(window) == []
+
+    clock[0] = _NOON + timedelta(minutes=25)
+    window._now_next_timer.timeout.emit()
+
+    assert subtitles() == ["News"] * 3
+    assert window.right_panel.program_title_label.full_text() == "No current program in the guide"
+    assert resets == []
+    assert window._now_next_timer.interval() == 30_000
+
+
+def test_timer_does_nothing_while_a_playlist_loads(loaded_window, held, other_playlist_file, monkeypatch):
+    window = loaded_window
+    window.playlist_controller.load_playlist(_file_source(other_playlist_file))
+    looked_up: list[str] = []
+    monkeypatch.setattr(window.epg_controller, "get_current_program", looked_up.append)
+
+    window._now_next_timer.timeout.emit()
+
+    assert looked_up == []
+
+
+@pytest.mark.parametrize("maximized", [False, True])
+def test_window_geometry_survives_a_restart(qapp, make_window, db_path, maximized):
+    window = make_window(db_path)
+    window.show()
+    window.resize(1024, 750)
+    if maximized:
+        window.showMaximized()
+    qapp.processEvents()
+    window.close()
+
+    restarted = make_window(db_path)
+
+    assert _reload_settings(db_path).settings.window_geometry
+    assert restarted.isMaximized() is maximized
+    if not maximized:
+        # No position: Qt fits this window into the 800x800 offscreen screen.
+        assert (restarted.width(), restarted.height()) == (1024, 750)
+
+
+def test_off_screen_window_position_is_brought_back(qapp, make_window, db_path):
+    window = make_window(db_path)
+    window.show()
+    window.move(6000, 5000)
+    qapp.processEvents()
+    window.close()
+
+    restarted = make_window(db_path)
+
+    screen = qapp.primaryScreen().availableGeometry()
+    assert screen.contains(restarted.x(), restarted.y())
+
+
+def test_saved_size_is_used_without_saved_geometry(make_window, db_path):
+    SettingsRepository(SQLiteConnection(db_path=db_path)).save_settings(
+        {"window_width": "1150", "window_height": "760", "window_geometry": "not base64 geometry"}
+    )
+
+    window = make_window(db_path)
+
+    assert (window.width(), window.height()) == (1150, 760)
+
+
+def test_collapsed_splitter_sizes_are_never_saved(qapp, loaded_window, db_path):
+    window = loaded_window
+    window.settings_controller.save_setting("splitter_sizes", (400, 800))
+    window.show()
+    window.menu_bar.show_library_panel_action.setChecked(False)
+    qapp.processEvents()
+
+    window._on_splitter_moved()
+    window.close()
+
+    repository = SettingsRepository(SQLiteConnection(db_path=db_path))
+    assert repository.get_setting("splitter_sizes") == "400,800"
+
+
+def _press(window: MainWindow, key: Qt.Key, *, repeat: bool = False) -> None:
+    window.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier, "", repeat))
+
+
+def test_shortcuts_are_ignored_while_loading_and_on_auto_repeat(
+    qapp, loaded_window, held, played_urls, other_playlist_file
+):
+    window = loaded_window
+    _activate_first_channel(qapp, window)
+    played_urls.clear()
+    muted = window.right_panel.player_widget.is_muted()
+
+    _press(window, Qt.Key.Key_Space, repeat=True)
+    _press(window, Qt.Key.Key_M, repeat=True)
+    window.playlist_controller.load_playlist(_file_source(other_playlist_file))
+    _press(window, Qt.Key.Key_Space)
+    _press(window, Qt.Key.Key_M)
+
+    assert played_urls == []
+    assert window.right_panel.player_widget.is_muted() is muted
+    assert not window.menu_bar.playlist_manager_action.isEnabled()
+    assert not window.menu_bar.refresh_epg_action.isEnabled()
+
+
+ADVERTISED_GUIDE = "http://guide.example/secret-token/epg.xml"
+
+
+@pytest.fixture
+def requested_guides(monkeypatch) -> list[str]:
+    requested: list[str] = []
+    monkeypatch.setattr(EPGService, "load_epg_from_url", lambda self, url, **_kwargs: requested.append(url))
+    return requested
+
+
+def _load_advertising(qapp, window: MainWindow, path: Path, guide: str) -> None:
+    path.write_text(f'#EXTM3U url-tvg="{guide}"\n#EXTINF:-1,A\nhttp://streams.example/a\n', encoding="utf-8")
+    window.epg_controller._thread_pool = _SyncPool()
+    window.playlist_controller.load_playlist(str(path))
+    _wait_for_render(qapp, window)
+
+
+def test_advertised_guide_is_loaded_for_its_source_only(
+    qapp, make_window, db_path, tmp_path, requested_guides, other_playlist_file, caplog
+):
+    window = make_window(db_path)
+    with caplog.at_level(logging.DEBUG):
+        _load_advertising(qapp, window, tmp_path / "tvg.m3u", ADVERTISED_GUIDE)
+        _load_advertising(qapp, window, tmp_path / "tvg.m3u", ADVERTISED_GUIDE)
+
+    assert requested_guides == [ADVERTISED_GUIDE]
+    assert "secret-token" not in caplog.text
+    settings = _reload_settings(db_path).settings
+    assert settings.last_epg_url == ""
+    assert window.menu_bar.epg_url_input.text() == ""
+    assert settings.last_epg_xtream_identity == _file_source(tmp_path / "tvg.m3u").source_identity
+    assert window.epg_status_label.toolTip().startswith("EPG: updated")
+
+    window.playlist_controller.load_playlist(str(other_playlist_file))
+    _wait_for_render(qapp, window)
+
+    assert window.epg_status_label.toolTip().startswith("EPG: from another source")
+
+
+@pytest.mark.parametrize("case", ["manual guide", "local file address"])
+def test_advertised_guide_is_not_loaded(qapp, make_window, db_path, tmp_path, requested_guides, case):
+    window = make_window(db_path)
+    if case == "manual guide":
+        window.settings_controller.save_setting("epg_url", "http://mine.example/g.xml")
+
+    _load_advertising(
+        qapp,
+        window,
+        tmp_path / "tvg.m3u",
+        ADVERTISED_GUIDE if case == "manual guide" else "file:///etc/passwd",
+    )
+
+    assert requested_guides == []
+
+
+def test_error_toasts_stay_longer_and_close_on_click(qapp, make_window, db_path):
+    window = make_window(db_path)
+    toast = window.notification
+
+    window.show_notification("Broken", NotificationType.ERROR)
+    assert toast.timer.interval() == 8000
+    QTest.mouseClick(toast, Qt.MouseButton.LeftButton)
+    assert toast.isHidden()
+
+    window.show_notification("Fine", NotificationType.SUCCESS)
+    assert toast.timer.interval() == 3000

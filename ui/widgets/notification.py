@@ -20,6 +20,10 @@ _TONE_MAP = {
 }
 
 
+_DURATION_MS = 3000
+_ERROR_DURATION_MS = 8000
+
+
 class NotificationWidget(QLabel):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -28,6 +32,7 @@ class NotificationWidget(QLabel):
         self.setWordWrap(True)
         self.hide()
         self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
         self.timer.timeout.connect(self._advance_queue)
         self._queue: list[tuple[str, NotificationType, int]] = []
         self._recent_signatures: dict[tuple[str, NotificationType], float] = {}
@@ -40,8 +45,10 @@ class NotificationWidget(QLabel):
         self,
         message: str,
         notification_type: NotificationType,
-        duration: int = 3000,
+        duration: int | None = None,
     ) -> None:
+        if duration is None:
+            duration = _ERROR_DURATION_MS if notification_type == NotificationType.ERROR else _DURATION_MS
         signature = (message, notification_type)
         now = time.monotonic()
         if now - self._recent_signatures.get(signature, 0.0) < 1.5:
@@ -87,6 +94,11 @@ class NotificationWidget(QLabel):
             return
         message, notification_type, duration = self._queue.pop(0)
         self._display_message(message, notification_type, duration)
+
+    def mousePressEvent(self, event) -> None:
+        self.timer.stop()
+        self._advance_queue()
+        event.accept()
 
     def set_anchor(self, anchor: QWidget | None) -> None:
         """Place toasts at the bottom of ``anchor`` instead of the window bottom.

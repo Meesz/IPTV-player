@@ -433,15 +433,13 @@ def test_manage_sources_request_opens_the_playlist_manager(make_main_window, mon
     assert opened == [True]
 
 
-def test_playback_chip_leaves_connecting_when_playlist_load_ends(main_window):
+def test_playback_chip_reports_the_player_not_the_playlist_load(main_window):
     chip = main_window.right_panel.playback_state_chip
     main_window._on_playlist_loading_started()
-    assert chip.text() == "Connecting"
+    assert chip.text() == "Idle"
 
     main_window._on_playlist_loading_cancelled()
 
-    # Loading stopped the player, so the chip must report its real (idle) state again.
-    assert main_window.right_panel.player_widget.current_state == "idle"
     assert chip.text() == "Idle"
 
 
@@ -469,7 +467,7 @@ def test_restored_channel_playback_wins_over_chip_sync(main_window, monkeypatch)
     monkeypatch.setattr(main_window, "_current_playlist", lambda: playlist)
     main_window._pending_channel_url = channel.url
     main_window._on_playlist_loading_started()
-    main_window._playlist_render_active = True
+    main_window._load.rendering = True
 
     main_window._on_playlist_render_complete()
 
@@ -482,7 +480,7 @@ def test_playback_chip_returns_to_idle_after_render_without_pending_channel(main
     monkeypatch.setattr(main_window, "_current_playlist", lambda: playlist)
     main_window._pending_channel_url = ""
     main_window._on_playlist_loading_started()
-    main_window._playlist_render_active = True
+    main_window._load.rendering = True
 
     main_window._on_playlist_render_complete()
 
@@ -516,7 +514,7 @@ def _finish_render_of(window, monkeypatch, channel: Channel) -> None:
     window._on_playlist_loaded(playlist)
     app = QApplication.instance()
     for _ in range(200):
-        if not window._playlist_render_active:
+        if window._load is None:
             return
         app.processEvents()
     pytest.fail("channel list render did not complete")
@@ -531,7 +529,7 @@ def test_abandoned_cross_source_load_does_not_autoplay_on_a_later_unrelated_load
     assert window._pending_channel_url == window.channel_x.url
     window._on_playlist_loading_started()
     if end_load == "failed":
-        window.playlist_controller.error_occurred.emit("Source B is unreachable")
+        window.playlist_controller.load_failed.emit("Source B is unreachable")
     else:
         window._on_playlist_loading_cancelled()
 
