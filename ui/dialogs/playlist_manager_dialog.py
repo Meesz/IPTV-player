@@ -168,6 +168,7 @@ class PlaylistManagerDialog(QDialog):
 
         self.playlist_list = QListWidget()
         self.playlist_list.setObjectName("playlist_list")
+        self.playlist_list.setAccessibleName("Saved playlists")
         self.playlist_list.itemSelectionChanged.connect(self._selection_changed)
         # Enter reaches the default button, which is Load Playlist.
         self.playlist_list.itemDoubleClicked.connect(lambda _item: self._select_playlist())

@@ -15,6 +15,7 @@ _LEGACY_KEYS = {"last_epg_path": "last_epg_file", "last_epg_url": "epg_url"}
 _BOOLS = {"true": True, "1": True, "yes": True, "on": True, "false": False, "0": False, "no": False, "off": False}
 # Far beyond any real window or volume, and small enough for Qt's C ints.
 _MAX_INT = 100_000
+_THEMES = ("dark", "light")
 
 
 class SettingsService:
@@ -74,6 +75,9 @@ class SettingsService:
             if not raw and field.name in _LEGACY_KEYS:  # startup seeds the current key empty
                 raw = stored.get(_LEGACY_KEYS[field.name]) or raw
             if raw is None:
+                continue
+            if field.name == "theme" and raw not in _THEMES:
+                logger.warning("Ignoring the invalid saved setting %r", field.name)
                 continue
             try:
                 values[field.name] = cls._parse_value(getattr(defaults, field.name), raw)

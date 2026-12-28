@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
-from PyQt6.QtGui import QContextMenuEvent, QKeyEvent, QWheelEvent
+from PyQt6.QtGui import QContextMenuEvent, QFont, QKeyEvent, QWheelEvent
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QLabel, QMenu, QMessageBox, QPushButton, QWidget
 
@@ -29,6 +29,7 @@ from infra.db.sqlite_connection import SQLiteConnection
 from infra.playback.vlc_backend import VLCBackend
 from infra.providers.xtream_client import XtreamAuth, XtreamClient
 from ui.controllers.epg_controller import EPGController
+from ui.styles.themes import Themes
 from ui.widgets.notification import NotificationType
 from ui.widgets.player_widget import PlayerWidget
 from ui.windows import main_window as main_window_module
@@ -1390,7 +1391,7 @@ def test_copying_an_xtream_stream_url_warns_and_never_shows_it(qapp, xtream_wind
 
     assert QApplication.clipboard().text() == url
     assert url not in caplog.text
-    assert window.notification.text() == "Stream URL copied"
+    assert window.notification.text() == "Stream URL copied (contains your login)"
 
 
 @pytest.mark.parametrize("answer", [QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes])
@@ -1708,3 +1709,64 @@ def test_nothing_beside_the_video_gets_a_native_window(qapp):
         window.close()
     finally:
         QApplication.setAttribute(attribute, before)
+
+
+def test_choosing_a_theme_applies_live_and_is_saved(qapp, loaded_window, db_path):
+    window = loaded_window
+    actions = window.menu_bar.theme_actions
+    assert actions["dark"].isChecked()
+    view = window.left_panel.channel_list
+    dark_list = view.viewport().grab().toImage()
+
+    actions["light"].trigger()
+
+    assert actions["light"].isChecked() and not actions["dark"].isChecked()
+    assert Themes.color("light", "panel").name().upper() in window.styleSheet()
+    assert view.viewport().grab().toImage() != dark_list
+    assert _reload_settings(db_path).settings.theme == "light"
+    window._set_main_interaction_enabled(False)
+    assert not window.menu_bar.theme_menu.isEnabled()
+
+
+def test_window_follows_a_change_of_the_system_font(qapp, loaded_window):
+    window = loaded_window
+    view = window.left_panel.channel_list
+    original = QApplication.font()
+    font = QFont(original)
+    try:
+        font.setPointSizeF(10)
+        QApplication.setFont(font)
+        qapp.processEvents()
+        assert view.sizeHintForRow(0) == 70
+        assert "font-size: 13px" in window.styleSheet()
+        chip = window.playlist_status_label
+        assert chip.height() == window.sources_button.sizeHint().height()
+
+        font.setPointSizeF(15)
+        QApplication.setFont(font)
+        qapp.processEvents()
+        assert view.sizeHintForRow(0) > 100
+        assert "font-size: 13px" not in window.styleSheet()
+        assert chip.height() == window.sources_button.sizeHint().height()
+        assert chip.toolTip()
+    finally:
+        QApplication.setFont(original)
+
+
+def test_copy_button_warns_that_an_xtream_address_contains_the_login(qapp, xtream_window, monkeypatch):
+    window = xtream_window
+    button = window.right_panel.copy_url_button
+    messages: list[str] = []
+    monkeypatch.setattr(window.notification, "show_message", lambda message, *_a, **_k: messages.append(message))
+    url = f"http://provider.example:8080/live/user/{XTREAM_PASSWORD}/101.ts"
+
+    window._play_channel(Channel(name="Provider One", url=url, playlist_path=window.xtream_identity))
+
+    wording = "Copy stream URL (contains your login)"
+    assert button.toolTip() == button.accessibleName() == wording
+    messages.clear()
+    button.click()
+    assert messages == ["Stream URL copied (contains your login)"]
+
+    window._play_channel(Channel(name="Plain", url=NEWS_URL, playlist_path="file::/x.m3u"))
+    assert button.toolTip() == button.accessibleName() == "Copy stream URL"

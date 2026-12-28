@@ -35,6 +35,7 @@ class EPGWidget(QFrame):
 
         self.upcoming_list = QListWidget()
         self.upcoming_list.setObjectName("upcoming_list")
+        self.upcoming_list.setAccessibleName("Up next")
         self.upcoming_list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         self.upcoming_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.upcoming_list.setTextElideMode(Qt.TextElideMode.ElideRight)

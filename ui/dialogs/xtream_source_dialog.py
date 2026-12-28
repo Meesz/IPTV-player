@@ -94,6 +94,7 @@ class XtreamSourceDialog(QDialog):
             self.password_input.setPlaceholderText("Leave blank to keep the saved password")
         self.output_combo = QComboBox()
         self.output_combo.addItems(["ts", "m3u8"])
+        self.output_combo.setAccessibleName("Output format")
 
         form.addRow("Display name", self.name_input)
         form.addRow("Server URL", self.server_input)

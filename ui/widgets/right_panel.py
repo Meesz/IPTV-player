@@ -24,6 +24,8 @@ _BUTTON_SIZE = QSize(34, 32)
 _EPG_MIN_WIDTH = 180
 _EPG_MAX_WIDTH = 320
 _INFO_MAX_HEIGHT = 180
+COPY_URL_LABEL = "Copy stream URL"
+COPY_LOGIN_URL_LABEL = "Copy stream URL (contains your login)"
 
 
 class ElidedLabel(QLabel):
@@ -306,8 +308,9 @@ class RightPanel(QFrame):
         self.epg_widget.setMaximumWidth(_EPG_MAX_WIDTH)
         row.addWidget(self.epg_widget, stretch=2)
 
-    def set_theme_mode(self, mode: str) -> None:
+    def set_theme_mode(self, mode: str, font_scale: float = 1.0) -> None:
         self._theme_mode = mode
+        self.now_playing_card.setMaximumHeight(round(_INFO_MAX_HEIGHT * font_scale))
         self._refresh_icons()
 
     def _icon(self, name: str, color_key: str):
@@ -337,9 +340,10 @@ class RightPanel(QFrame):
         self.volume_value_label.setText(f"{value}%")
 
     @staticmethod
-    def _set_button_label(button: QPushButton, tooltip: str) -> None:
+    def _set_button_label(button: QPushButton, tooltip: str, name: str = "") -> None:
         button.setToolTip(tooltip)
-        button.setAccessibleName(tooltip.split(" (", maxsplit=1)[0])
+        # Without a name of its own, the tooltip minus its shortcut.
+        button.setAccessibleName(name or tooltip.split(" (", maxsplit=1)[0])
 
     def set_muted(self, muted: bool) -> None:
         self.mute_button.setChecked(muted)
@@ -390,7 +394,11 @@ class RightPanel(QFrame):
         channel: Channel | None,
         program: Program | None,
         playlist_label: str = "",
+        *,
+        url_has_login: bool = False,
     ) -> None:
+        copy_label = COPY_LOGIN_URL_LABEL if channel and url_has_login else COPY_URL_LABEL
+        self._set_button_label(self.copy_url_button, copy_label, copy_label)
         if not channel:
             self.channel_title_label.setText("No channel selected")
             self.channel_meta_label.setText("Pick a channel from the guide to start watching.")
@@ -430,6 +438,7 @@ class RightPanel(QFrame):
         self.program_title_label.setText("")
         self._set_program_description("")
         self.copy_url_button.setEnabled(False)
+        self._set_button_label(self.copy_url_button, COPY_URL_LABEL)
 
     def set_stream_url(self, url: str) -> None:
         self._current_stream_url = url

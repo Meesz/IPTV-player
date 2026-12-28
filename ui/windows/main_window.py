@@ -62,7 +62,7 @@ from ui.widgets.left_panel import LeftPanel
 from ui.widgets.loading_overlay import LoadingOverlay
 from ui.widgets.menu_bar import MenuBar
 from ui.widgets.notification import NotificationType, NotificationWidget
-from ui.widgets.right_panel import RightPanel
+from ui.widgets.right_panel import COPY_LOGIN_URL_LABEL, COPY_URL_LABEL, RightPanel
 
 logger = logging.getLogger(__name__)
 
@@ -325,6 +325,7 @@ class MainWindow(QMainWindow):
         self._connect_library_signals()
 
     def _connect_library_signals(self) -> None:
+        self.menu_bar.theme_group.triggered.connect(self._on_theme_chosen)
         self.epg_controller.stale_load_finished.connect(self._update_epg_status_label)
         self.left_panel.manage_sources_requested.connect(self._open_playlist_manager)
         self.left_panel.clear_filters_requested.connect(self._clear_filters)
@@ -333,23 +334,38 @@ class MainWindow(QMainWindow):
             view.menu_requested.connect(partial(self._show_channel_menu, view))
 
     def _apply_theme(self) -> None:
-        self.setStyleSheet(Themes.get_dark_theme() if self._theme == "dark" else Themes.get_light_theme())
-        if hasattr(self, "left_panel"):
-            self.left_panel.set_theme_mode(self._theme)
-        if hasattr(self, "right_panel"):
-            self.right_panel.set_theme_mode(self._theme)
-        if hasattr(self, "sources_button"):
-            self.sources_button.setIcon(
-                make_icon(
-                    "sources",
-                    Themes.color(self._theme, "text"),
-                    18,
-                    disabled_color=Themes.color(self._theme, "faint"),
-                )
+        scale = Themes.font_scale(QApplication.font())
+        self.setStyleSheet(Themes.stylesheet(self._theme, scale))
+        self.left_panel.set_theme_mode(self._theme, scale)
+        self.right_panel.set_theme_mode(self._theme, scale)
+        self.sources_button.setIcon(
+            make_icon(
+                "sources",
+                Themes.color(self._theme, "text"),
+                18,
+                disabled_color=Themes.color(self._theme, "faint"),
             )
+        )
+        self.toolbar.setFixedHeight(round(48 * scale))
+        self.sources_button.ensurePolished()
+        for chip in (self.playlist_status_label, self.epg_status_label):
+            chip.setFixedHeight(self.sources_button.sizeHint().height())
+            if text := chip.property("fullText"):  # elided again for the new font
+                self._set_status_chip(chip, text, chip.property("stateTone"))
+
+    def event(self, event: QEvent | None) -> bool:
+        if event is not None and event.type() == QEvent.Type.ApplicationFontChange:
+            self._apply_theme()
+        return super().event(event)
+
+    def _on_theme_chosen(self, action: QAction) -> None:
+        self._theme = action.data()
+        self.settings_controller.save_setting("theme", self._theme)
+        self._apply_theme()
 
     def _apply_saved_preferences(self) -> None:
         settings = self.settings_controller.settings
+        self.menu_bar.theme_actions.get(self._theme, self.menu_bar.theme_actions["dark"]).setChecked(True)
         self.menu_bar.play_on_single_click_action.setChecked(settings.play_on_single_click)
         self.menu_bar.show_now_playing_action.setChecked(settings.show_now_playing_in_list)
         self.menu_bar.show_library_panel_action.setChecked(settings.left_panel_visible)
@@ -856,7 +872,12 @@ class MainWindow(QMainWindow):
             if current_playlist and current_playlist.source_reference
             else ""
         )
-        self.right_panel.set_now_playing(self._current_channel, program, playlist_label)
+        self.right_panel.set_now_playing(
+            self._current_channel,
+            program,
+            playlist_label,
+            url_has_login=bool(self._current_channel and self._has_login(self._current_channel)),
+        )
         return program
 
     def _refresh_favorite_button(self) -> None:
@@ -905,13 +926,20 @@ class MainWindow(QMainWindow):
         if not url:
             self.show_notification("No stream URL available", NotificationType.WARNING)
             return
-        self._copy_stream_url(url)
+        channel = self._current_channel
+        self._copy_stream_url(url, has_login=bool(channel and self._has_login(channel)))
 
-    def _copy_stream_url(self, url: str) -> None:
+    def _has_login(self, channel: Channel) -> bool:
+        """Whether the stream address carries the user's login (Xtream puts it in the path)."""
+        # Source identities start with their type, so this holds for removed sources too.
+        return (channel.playlist_path or self._active_playlist_path).startswith("xtream::")
+
+    def _copy_stream_url(self, url: str, *, has_login: bool) -> None:
         clipboard = QApplication.clipboard()
         assert clipboard is not None  # a running QApplication always has a clipboard
         clipboard.setText(url)
-        self.show_notification("Stream URL copied", NotificationType.SUCCESS, duration=1500)
+        message = "Stream URL copied (contains your login)" if has_login else "Stream URL copied"
+        self.show_notification(message, NotificationType.SUCCESS, duration=1500)
 
     def _on_toggle_fullscreen(self) -> None:
         if not self.right_panel.player_widget.toggle_fullscreen():
@@ -962,10 +990,9 @@ class MainWindow(QMainWindow):
             add("Play", partial(self._on_channel_selected, channel))
             favorite = self._is_favorite(channel)
             add("Remove from favorites" if favorite else "Add to favorites", partial(self._toggle_favorite, channel))
-            # Source identities start with their type, so this holds for removed sources too.
-            xtream = (channel.playlist_path or self._active_playlist_path).startswith("xtream::")
-            copy_text = "Copy stream URL (contains your login)" if xtream else "Copy stream URL"
-            add(copy_text, partial(self._copy_stream_url, channel.url))
+            has_login = self._has_login(channel)
+            copy_text = COPY_LOGIN_URL_LABEL if has_login else COPY_URL_LABEL
+            add(copy_text, partial(self._copy_stream_url, channel.url, has_login=has_login))
         if view is self.left_panel.recent_list:
             menu.addSeparator()
             add("Clear history", self._clear_history)
@@ -1195,6 +1222,7 @@ class MainWindow(QMainWindow):
         style.polish(label)
         # Measure the chip chrome (padding, border, margin) from the polished style so the
         # ellipsis is computed for the real text width and never clipped.
+        label.setProperty("fullText", text)
         label.setText(text)
         metrics = label.fontMetrics()
         chrome = max(0, label.sizeHint().width() - metrics.horizontalAdvance(text))
@@ -1397,6 +1425,7 @@ class MainWindow(QMainWindow):
             self.menu_bar.refresh_epg_action,
         ):
             action.setEnabled(enabled)
+        self.menu_bar.theme_menu.setEnabled(enabled)
 
     def _on_loading_cancel_requested(self) -> None:
         if self._load is not None and self._load.rendering:

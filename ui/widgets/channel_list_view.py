@@ -259,17 +259,24 @@ class ChannelRowDelegate(QStyledItemDelegate):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._mode = "dark"
+        self._font_scale = 1.0
+        self.row_height = self.ROW_HEIGHT
 
     def set_theme_mode(self, mode: str) -> None:
         self._mode = mode
 
+    def set_font_scale(self, scale: float) -> bool:
+        """Grow text and rows with the system font; say whether rows changed height."""
+        self._font_scale = scale
+        previous, self.row_height = self.row_height, round(self.ROW_HEIGHT * scale)
+        return previous != self.row_height
+
     def _color(self, key: str) -> QColor:
         return Themes.color(self._mode, key)
 
-    @staticmethod
-    def _font(base: QFont, pixel_size: int, *, semibold: bool) -> QFont:
+    def _font(self, base: QFont, pixel_size: int, *, semibold: bool) -> QFont:
         font = QFont(base)
-        font.setPixelSize(pixel_size)
+        font.setPixelSize(round(pixel_size * self._font_scale))
         font.setWeight(QFont.Weight.DemiBold if semibold else QFont.Weight.Normal)
         return font
 
@@ -396,7 +403,7 @@ class ChannelRowDelegate(QStyledItemDelegate):
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
         # Width is intentionally small and independent of option.rect: the view stretches rows
         # to the viewport, and a stale rect width would create a horizontal scroll range.
-        return QSize(1, self.ROW_HEIGHT)
+        return QSize(1, self.row_height)
 
     def _paint_badges(
         self,
@@ -505,8 +512,13 @@ class ChannelListView(QListView):
             return
         super().dataChanged(top_left, bottom_right, role_list)
 
-    def set_theme_mode(self, mode: str) -> None:
+    def set_theme_mode(self, mode: str, font_scale: float = 1.0) -> None:
         self._delegate.set_theme_mode(mode)
+        first_row = self._first_visible_row()
+        if self._delegate.set_font_scale(font_scale):
+            self.doItemsLayout()  # type: ignore[attr-defined]  # missing from the PyQt6 stubs
+            if self._model.rowCount():
+                self.scrollTo(self._model.index(first_row), QListView.ScrollHint.PositionAtTop)
         viewport = self.viewport()
         assert viewport is not None  # item views always have a viewport
         viewport.update()
@@ -623,7 +635,7 @@ class ChannelListView(QListView):
         if bottom_index.isValid():
             end_row = bottom_index.row()
         else:
-            estimated = max(1, viewport.height() // ChannelRowDelegate.ROW_HEIGHT + 1)
+            estimated = max(1, viewport.height() // self._delegate.row_height + 1)
             end_row = min(row_count - 1, start_row + estimated)
 
         return [

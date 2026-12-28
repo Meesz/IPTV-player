@@ -1,4 +1,4 @@
-from PyQt6.QtGui import QAction
+from PyQt6.QtGui import QAction, QActionGroup
 from PyQt6.QtWidgets import QLineEdit, QMenuBar, QPushButton
 
 
@@ -39,6 +39,7 @@ class MenuBar(QMenuBar):
         self.epg_url_input = QLineEdit()
         self.epg_url_input.setObjectName("epg_url_input")
         self.epg_url_input.setPlaceholderText("XMLTV guide URL")
+        self.epg_url_input.setAccessibleName("XMLTV guide URL")
         self.epg_url_input.setMaximumWidth(320)
         self.epg_url_input.setClearButtonEnabled(True)
         self.load_epg_url_button = QPushButton("Load guide")
@@ -60,3 +61,13 @@ class MenuBar(QMenuBar):
         self.show_library_panel_action.setCheckable(True)
         self.show_library_panel_action.setChecked(True)
         view_menu.addAction(self.show_library_panel_action)
+
+        self.theme_menu = view_menu.addMenu("&Theme")
+        self.theme_group = QActionGroup(self)
+        self.theme_actions: dict[str, QAction] = {}
+        for mode, text in (("dark", "&Dark"), ("light", "&Light")):
+            action = QAction(text, self.theme_group)
+            action.setCheckable(True)
+            action.setData(mode)
+            self.theme_menu.addAction(action)
+            self.theme_actions[mode] = action

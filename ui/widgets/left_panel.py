@@ -31,6 +31,9 @@ SORT_OPTIONS = [
     ("Favorites First", "favorites_first"),
 ]
 
+_MIN_WIDTH = 340
+_MAX_MIN_WIDTH = 420
+
 _OPEN_MANAGER_LABEL = "Open Playlist Manager"
 _CLEAR_FILTERS_LABEL = "Clear filters"
 _EMPTY_CHANNELS_TITLE = "No channels match"
@@ -47,7 +50,7 @@ def _unsaved_source(identity: str) -> str:
     if kind == "file":
         return Path(rest).name
     if kind == "xtream":
-        return rest  # server, user and output: the identity never holds the password
+        return redact_url(rest.split("::", 1)[0])  # the server only; the user name is private
     return redact_url(rest if separator else identity) or "active"
 
 
@@ -106,7 +109,7 @@ class LeftPanel(QFrame):
         super().__init__()
         self.setObjectName("library_panel")
         self.setFrameStyle(QFrame.Shape.NoFrame)
-        self.setMinimumWidth(340)
+        self.setMinimumWidth(_MIN_WIDTH)
         self._logo_provider = ChannelLogoProvider(self)
         self._collection_views: dict[QWidget, tuple[QStackedWidget, CollectionStateWidget]] = {}
         self._channel_program_resolver: Callable[[list[Channel]], dict[str, Program]] | None = None
@@ -131,6 +134,9 @@ class LeftPanel(QFrame):
         self.channel_list.visible_channels_changed.connect(self._schedule_visible_program_refresh)
         self.favorites_list = ChannelListView(self._logo_provider)
         self.recent_list = ChannelListView(self._logo_provider)
+        self.channel_list.setAccessibleName("Channels")
+        self.favorites_list.setAccessibleName("Favorite channels")
+        self.recent_list.setAccessibleName("Recent channels")
         self.favorites_list.visible_channels_changed.connect(self._schedule_visible_program_refresh)
         self.recent_list.visible_channels_changed.connect(self._schedule_visible_program_refresh)
 
@@ -164,11 +170,14 @@ class LeftPanel(QFrame):
             pinned_texts=("All",),
         )
         self.category_combo.setPlaceholderText("Category")
+        self.category_combo.setAccessibleName("Category")
+        self.category_combo.popup_list.setAccessibleName("Categories")
         controls.addWidget(self.category_combo, stretch=2)
 
         self.sort_combo = WheelSafeComboBox()
         for label, value in SORT_OPTIONS:
             self.sort_combo.addItem(label, value)
+        self.sort_combo.setAccessibleName("Sort channels")
         controls.addWidget(self.sort_combo, stretch=1)
         layout.addLayout(controls)
 
@@ -380,9 +389,11 @@ class LeftPanel(QFrame):
         if index >= 0:
             self.sort_combo.setCurrentIndex(index)
 
-    def set_theme_mode(self, mode: str) -> None:
+    def set_theme_mode(self, mode: str, font_scale: float = 1.0) -> None:
+        # Wider for larger text, but never so wide that the player loses its room at the minimum size.
+        self.setMinimumWidth(min(round(_MIN_WIDTH * font_scale), _MAX_MIN_WIDTH))
         for view in (self.channel_list, self.favorites_list, self.recent_list):
-            view.set_theme_mode(mode)
+            view.set_theme_mode(mode, font_scale)
 
     def highlight_channel(self, channel: Channel) -> None:
         self.set_current_channel(channel.identity_key())

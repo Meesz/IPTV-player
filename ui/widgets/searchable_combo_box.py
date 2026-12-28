@@ -121,6 +121,7 @@ class SearchableComboBox(WheelSafeComboBox):
         self._proxy.setSourceModel(self.model())
         self._popup = _SearchPopup(self, empty_text)
         self._popup.search_field.setPlaceholderText(search_placeholder)
+        self._popup.search_field.setAccessibleName(search_placeholder)
         self._popup.list_view.setModel(self._proxy)
         self._popup.list_view.clicked.connect(self._choose_popup_index)
         self._popup.search_field.textChanged.connect(self._apply_filter)
