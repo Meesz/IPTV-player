@@ -30,11 +30,33 @@ logger = logging.getLogger(__name__)
 _LETTER_DIGIT_GAP = re.compile(r"(?<=[^\W\d_])[\s._-]+(?=\d)|(?<=\d)[\s._-]+(?=[^\W\d_])")
 
 
+# Letters NFKD does not take apart, as people type them without that keyboard.
+_PLAIN_LETTERS = str.maketrans(
+    {
+        "ł": "l",
+        "ø": "o",
+        "đ": "d",
+        "ð": "d",
+        "ħ": "h",
+        "ŧ": "t",
+        "ŋ": "n",
+        "ı": "i",  # noqa: RUF001  (the dotless i is meant)
+        "æ": "ae",
+        "œ": "oe",
+        "þ": "th",
+    }
+)
+_UNDECOMPOSED = re.compile(f"[{''.join(map(chr, _PLAIN_LETTERS))}]")
+
+
 def _fold(text: str) -> str:
     """``text`` as search compares it: without accents, case, or a gap between a word and its number."""
     if not text.isascii():
         text = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
-    return _LETTER_DIGIT_GAP.sub("", text.casefold())
+    text = text.casefold()
+    if _UNDECOMPOSED.search(text):
+        text = text.translate(_PLAIN_LETTERS)
+    return _LETTER_DIGIT_GAP.sub("", text)
 
 
 def _index_for_search(playlist: Playlist) -> dict[int, str]:
@@ -109,6 +131,7 @@ class PlaylistService:
         playlist.name = final_reference.display_label()
         self._apply_source_path(playlist)
         _index_for_search(playlist)  # here, off the GUI thread, so the first keystroke is quick
+        self._prepare_relink(playlist)
         if update_current:
             self._current_playlist = playlist
         logger.info(
@@ -153,6 +176,21 @@ class PlaylistService:
             except RepositoryError:
                 self._keep_previous_identity(playlist)
                 raise
+
+    def relink_saved_rows(self, playlist: Playlist) -> None:
+        """Move favorites and history whose stream URL the loaded source has changed."""
+        playlist.relinked_urls = self.repository.relink_source_data(playlist)
+
+    def _prepare_relink(self, playlist: Playlist) -> None:
+        """Index names on the loading thread when ``relink_saved_rows`` is going to need them."""
+        identities = [playlist.source_path]
+        if playlist.replaced_reference:
+            identities.append(playlist.replaced_reference.source_identity)
+        try:
+            if self.repository.has_unlisted_data(identities, playlist):
+                playlist.find_namesake("", "")
+        except Exception as exc:  # only a head start: the load must not fail over it
+            logger.debug("Could not prepare the saved data check: %s", type(exc).__name__)
 
     def _keep_previous_identity(self, playlist: Playlist) -> None:
         """Nothing was moved, so stay on the entry that holds the saved data; the next load tries again."""

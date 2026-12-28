@@ -220,6 +220,8 @@ class PlayerWidget(QFrame):
         self._media = None  # of the running attempt, for its statistics
         self._video_wanted = False  # VLC has a picture to show
         self._video_covered = False  # something has to be drawn where the picture is
+        self._notice = ""  # replaces picture and message while another source is loading
+        self._message = _IDLE_TEXT  # the player's own message, to go back to
         self._generation = 0
         self._start_pending = False
         self._paused = False
@@ -313,17 +315,38 @@ class PlayerWidget(QFrame):
         self._video_covered = covered
         self._update_page()
 
+    def show_notice(self, text: str) -> None:
+        """Show ``text`` instead of the picture until ``end_notice``; ``stop`` then keeps fullscreen."""
+        self._notice = text
+        self.status_overlay.hide()
+        self.placeholder.setText(text)
+        self.placeholder.show()
+        self._update_page()
+
+    def end_notice(self, *, keep_fullscreen: bool = False) -> None:
+        """Back to the player's own messages; fullscreen is left unless something follows."""
+        if not self._notice:
+            return
+        self._notice = ""
+        self.placeholder.setText(self._message)
+        self.placeholder.setVisible(self.current_state != "playing")
+        if not keep_fullscreen:
+            self._exit_fullscreen()
+        self._update_page()
+
     def _update_page(self) -> None:
         # Nothing of the main window lies over the fullscreen window.
         hidden = self._video_covered and not self.is_fullscreen
-        visible = self._video_wanted and not hidden
+        visible = self._video_wanted and not hidden and not self._notice
         self.page_stack.setCurrentWidget(self.video_surface if visible else self.message_surface)
 
     def _show_message(self, text: str) -> None:
         self.overlay_timer.stop()
         self.status_overlay.hide()
-        self.placeholder.setText(text)
-        self.placeholder.show()
+        self._message = text
+        if not self._notice:
+            self.placeholder.setText(text)
+            self.placeholder.show()
 
     def _on_vlc_event(self, generation: int, kind: str, value: float) -> None:
         if generation != self._generation or self.player is None:
@@ -457,7 +480,7 @@ class PlayerWidget(QFrame):
         self._show_message_page()
         self._cancel_attempt()
         if self.vlc_available and self.player:
-            if self.is_fullscreen:
+            if self.is_fullscreen and not self._notice:
                 self._exit_fullscreen()
             self.player.stop()
             self._show_message(_IDLE_TEXT)
@@ -572,7 +595,8 @@ class PlayerWidget(QFrame):
     def _mark_live(self) -> None:
         self.overlay_timer.stop()
         self.status_overlay.hide()
-        self.placeholder.hide()
+        if not self._notice:
+            self.placeholder.hide()
         self._set_state("playing", "Stream is live")
 
     def _on_media_stopped(self) -> None:
@@ -777,6 +801,7 @@ class PlayerWidget(QFrame):
         self.show()
         self._setup_player()
         self.is_fullscreen = False
+        self.end_notice()  # the window's own loading card takes over
         self._update_page()
 
     def keyPressEvent(self, event) -> None:

@@ -1500,7 +1500,8 @@ def test_a_channel_its_source_no_longer_lists_is_reported(qapp, loaded_window, o
     _pump_until(qapp, lambda: window._load is None)
     toasts.clear()
 
-    window.left_panel.recent_list.channel_activated.emit(replace(channel, url="http://streams.example/gone"))
+    gone = replace(channel, name="Gone", url="http://streams.example/gone")  # no namesake to follow either
+    window.left_panel.recent_list.channel_activated.emit(gone)
     _pump_until(qapp, lambda: window._load is None)
 
     assert any("no longer listed" in message for message in toasts)
@@ -1725,7 +1726,7 @@ def test_choosing_a_theme_applies_live_and_is_saved(qapp, loaded_window, db_path
     assert view.viewport().grab().toImage() != dark_list
     assert _reload_settings(db_path).settings.theme == "light"
     window._set_main_interaction_enabled(False)
-    assert not window.menu_bar.theme_menu.isEnabled()
+    assert window.menu_bar.theme_menu.isEnabled()  # a theme switch is harmless during a load
 
 
 def test_window_follows_a_change_of_the_system_font(qapp, loaded_window):

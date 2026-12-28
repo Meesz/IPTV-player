@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 
+from PyQt6 import sip
 from PyQt6.QtCore import QByteArray, QEvent, QPoint, QRect, QSize, Qt, QTimer
 from PyQt6.QtGui import QAction
 from PyQt6.QtWidgets import (
@@ -74,6 +75,7 @@ _NOW_NEXT_INTERVAL_MS = 30_000
 # How much of the window's top edge must be on a screen for it to be dragged back by hand.
 _REACHABLE_TITLE_WIDTH = 100
 _VOLUME_STEP = 5
+_NOT_LISTED_MESSAGE = "That channel is no longer listed by this source. Pick another one."
 
 _NOTIFICATION_LOG_LEVELS = {
     NotificationType.WARNING: logging.WARNING,
@@ -140,6 +142,7 @@ class MainWindow(QMainWindow):
         # Tells entries sharing a URL apart. Not stored, so at startup the last of them wins.
         self._pending_channel_name = ""
         self._load: _Load | None = None
+        self._focus_before_load: QWidget | None = None
         # The active source was edited, so the channels on screen are those of its old address.
         self._list_is_stale = False
         # Zapping: the last Page Up/Down target and the Recent order it walks through.
@@ -492,6 +495,7 @@ class MainWindow(QMainWindow):
         # Playback and the list on screen stay as they are until another source has loaded.
         playlist = self._current_playlist()
         self._load = _Load(shown_before=playlist.source_reference if playlist else None)
+        self._focus_before_load = self.focusWidget()  # disabling its panel moves the focus away
         self._set_main_interaction_enabled(False)
         self.right_panel.player_widget.set_video_covered(True)
         self.loading_overlay.show_message("Loading playlist", "Loading playlist source")
@@ -519,7 +523,12 @@ class MainWindow(QMainWindow):
         self._load = None
         self.loading_overlay.hide()
         self.right_panel.player_widget.set_video_covered(False)
+        # Still showing means nothing followed: leave fullscreen so the window's message is seen.
+        self.right_panel.player_widget.end_notice()
         self._set_main_interaction_enabled(True)
+        focus, self._focus_before_load = self._focus_before_load, None
+        if focus is not None and not sip.isdeleted(focus) and focus.isVisible():
+            focus.setFocus()
 
     def _abandon_load(self, title: str, detail: str, chip: str) -> None:
         """After a failed or cancelled load, show what was there before, or why there is nothing."""
@@ -571,12 +580,21 @@ class MainWindow(QMainWindow):
         if before and reference and reference.source_type == PlaylistSourceType.XTREAM and before.xtream:
             # The address or password in the stream URL may have changed.
             url = stream_url_rebinder(before.normalized_xtream(), reference.normalized_xtream())(url)
-        found = playlist.find_channel(url, channel.name, channel.group)
-        if found is None:
-            # A playlist at a new address or with a new password lists the channel under a new URL.
-            namesakes = [c for c in playlist.channels if (c.name, c.group) == (channel.name, channel.group)]
-            found = namesakes[0] if len(namesakes) == 1 else None
+        # A playlist at a new address or with a new password lists the channel under a new URL.
+        found = playlist.locate(url, channel.name, channel.group)
         return found or replace(channel, url=url, playlist_path=playlist.source_path)
+
+    def _carry_over_remembered(self, playlist: Playlist) -> None:
+        """Zapping and "previous channel" keep their own copies of this source's channels."""
+        replaced = playlist.replaced_reference
+        identities = {playlist.source_path, replaced.source_identity if replaced else playlist.source_path}
+
+        def follow(channel: Channel) -> Channel:
+            return self._carry_over_channel(channel, playlist) if channel.playlist_path in identities else channel
+
+        self._last_played = follow(self._last_played) if self._last_played else None
+        self._previous_channel = follow(self._previous_channel) if self._previous_channel else None
+        self._recent_walk = [follow(channel) for channel in self._recent_walk]
 
     def _on_playlist_loaded(self, playlist: Playlist) -> None:
         replaced = playlist.replaced_reference
@@ -585,6 +603,7 @@ class MainWindow(QMainWindow):
             replaced.source_identity if replaced else playlist.source_path,
         )
         self._list_is_stale = False
+        self._carry_over_remembered(playlist)
         if self._current_channel:
             if same_source:
                 before_url = self._current_channel.url
@@ -596,6 +615,13 @@ class MainWindow(QMainWindow):
                     user_agent=source.http_user_agent,
                     referrer=source.http_referrer,
                 )
+                if self._current_channel.url != before_url:  # what the next start resumes
+                    self.settings_controller.save_settings(
+                        {
+                            "last_channel_url": self._current_channel.url,
+                            "last_channel_group": self._current_channel.group,
+                        }
+                    )
             else:
                 self._release_current_channel()
         # A guide still downloading for another source must not replace this one's.
@@ -678,16 +704,15 @@ class MainWindow(QMainWindow):
     def _restore_pending_channel(self, playlist: Playlist) -> None:
         if not self._pending_channel_url:
             return
-        channel = playlist.find_channel(
-            self._pending_channel_url, self._pending_channel_name, self._pending_channel_group
-        )
+        channel = playlist.locate(self._pending_channel_url, self._pending_channel_name, self._pending_channel_group)
+        if channel and self._zap_key == (self._pending_channel_url, playlist.source_path):
+            self._zap_key = channel.identity_key()  # the walk goes on from its new URL
         self._clear_pending_channel()
         if channel:
+            self.right_panel.player_widget.end_notice(keep_fullscreen=True)
             self._play_channel(channel)
         else:
-            self.show_notification(
-                "That channel is no longer listed by this source. Pick another one.", NotificationType.WARNING
-            )
+            self.show_notification(_NOT_LISTED_MESSAGE, NotificationType.WARNING)
 
     def _on_epg_loading_started(self) -> None:
         self._set_status_chip(self.epg_status_label, "EPG: loading...", "warning")
@@ -803,7 +828,19 @@ class MainWindow(QMainWindow):
             self._pending_channel_url = channel.url
             self._pending_channel_group = channel.group
             self._pending_channel_name = channel.name
+            player = self.right_panel.player_widget
+            if player.is_fullscreen and self._load is not None:
+                player.show_notice(f"Loading {reference.display_label()}")
             return
+
+        playlist = self._current_playlist()
+        if playlist and channel.playlist_path == playlist.source_path and not playlist.get_channel_by_url(channel.url):
+            # A saved or remembered entry whose address the source has since changed.
+            listed = playlist.locate(channel.url, channel.name, channel.group)
+            if listed is None:
+                self.show_notification(_NOT_LISTED_MESSAGE, NotificationType.WARNING)
+                return
+            channel = listed
 
         self._play_channel(channel)
 
@@ -1086,6 +1123,12 @@ class MainWindow(QMainWindow):
             active = self._saved_active_source()
             if active:
                 self._on_playlist_selected_from_manager(active)
+            else:
+                self._abandon_load(
+                    "Could not reload the playlist",
+                    "Its source changed and could not be read. Open Playlist Manager and load it again.",
+                    "Load failed",
+                )
 
     def _saved_active_source(self) -> PlaylistReference | None:
         return self._read(
@@ -1109,9 +1152,17 @@ class MainWindow(QMainWindow):
             return False
         self._active_playlist_path = active
         after = next((item for item in playlists if item.source_identity == active), None)
-        if before and after and _connection(before) != _connection(after):
+        # A source that could not be read before saving counts as changed.
+        if before is None:
+            changed = after is not None and self._current_playlist() is not None
+        else:
+            changed = after is not None and _connection(before) != _connection(after)
+        if changed:
             self._list_is_stale = True
-            # Kept channels of the old address could be played and saved again.
+        # Kept channels of an old address or identity could be played and saved again.
+        kept = {item.source_identity for item in playlists}
+        remembered = [self._last_played, self._previous_channel, *self._recent_walk]
+        if changed or any(channel and channel.playlist_path not in kept for channel in remembered):
             self._previous_channel = self._last_played = None
             self._zap_key, self._recent_walk = None, []
         # Saving may have moved or deleted data and settings behind the caches.
@@ -1282,7 +1333,7 @@ class MainWindow(QMainWindow):
                 return self._on_loading_cancel_requested
             return search_bar.clear if focused is search_bar and search_bar.text() else None
         if key == Qt.Key.Key_L and mods == Qt.KeyboardModifier.ControlModifier:
-            return self.left_panel.focus_search
+            return self._focus_search
         if key == Qt.Key.Key_Down and plain and focused is search_bar:
             return self._focus_channel_list
         if isinstance(focused, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)):
@@ -1306,6 +1357,10 @@ class MainWindow(QMainWindow):
         if key == Qt.Key.Key_Backspace:
             return self._play_previous_channel
         return None
+
+    def _focus_search(self) -> None:
+        self.menu_bar.show_library_panel_action.setChecked(True)  # a hidden field takes no typing
+        self.left_panel.focus_search()
 
     def _focus_channel_list(self) -> None:
         self.left_panel.search_bar.flush()
@@ -1333,6 +1388,7 @@ class MainWindow(QMainWindow):
             channels = self._recent_walk
             row = next((i for i, c in enumerate(channels) if c.identity_key() == anchor), -1)
         else:
+            self._recent_walk = []  # zapping elsewhere ends the walk: the next one starts anew
             channels = view.channel_model.channels()
             # The highlighted row itself when it is the starting point: an address can be listed twice.
             on_it = key and key == anchor
@@ -1355,9 +1411,7 @@ class MainWindow(QMainWindow):
         previous = self._previous_channel
         if previous is None:  # nothing to go back to since the start: ask the history
             current = self._current_channel_key()
-            recent = self.history_controller.get_recent_channels(limit=2)
-            previous = next((c for c in recent if c.identity_key() != current), None)
-
+            previous = next((c for c in self._recent(2) if c.identity_key() != current), None)
         if previous is None:
             self.show_notification("No previous channel yet. Play another channel first.", NotificationType.INFO)
             return
@@ -1425,7 +1479,6 @@ class MainWindow(QMainWindow):
             self.menu_bar.refresh_epg_action,
         ):
             action.setEnabled(enabled)
-        self.menu_bar.theme_menu.setEnabled(enabled)
 
     def _on_loading_cancel_requested(self) -> None:
         if self._load is not None and self._load.rendering:

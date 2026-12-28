@@ -6,7 +6,7 @@ Every function runs inside a transaction the caller opened.
 import sqlite3
 from collections.abc import Callable, Sequence
 
-from core.models import PlaylistReference, PlaylistSourceType, stream_url_rebinder
+from core.models import Playlist, PlaylistReference, PlaylistSourceType, stream_url_rebinder
 
 # (entry as it was, entry as it is now)
 Rebind = tuple[PlaylistReference, PlaylistReference]
@@ -19,6 +19,45 @@ def move_source_data(conn: sqlite3.Connection, rebinds: Sequence[Rebind]) -> Non
     _move_settings(conn, rebinds)
     # Read everything before writing, so swapped or chained identities cannot mix.
     moves = {table: _changed_rows(conn, table, rebinds) for table in _TABLES}
+    _rewrite(conn, moves)
+
+
+def has_unlisted_data(conn: sqlite3.Connection, identities: Sequence[str], playlist: Playlist) -> bool:
+    return any(
+        playlist.get_channel_by_url(row["url"]) is None
+        for table in _TABLES
+        for identity in identities
+        for row in conn.execute(f"SELECT url FROM {table} WHERE playlist_path = ?", (identity,))
+    )
+
+
+def relink_source_data(conn: sqlite3.Connection, playlist: Playlist) -> dict[str, str]:
+    """Give saved rows whose URL the source no longer lists the URL of their one namesake.
+
+    Rows without exactly one are left as they are. Returns ``{old URL: new URL}``.
+    """
+    moved: dict[str, str] = {}
+    moves: dict[str, list[dict]] = {table: [] for table in _TABLES}
+    for table in _TABLES:
+        query = f"SELECT rowid AS row_id, * FROM {table} WHERE playlist_path = ? ORDER BY rowid"
+        for row in conn.execute(query, (playlist.source_path,)):
+            if playlist.get_channel_by_url(row["url"]) is not None:
+                continue
+            channel = playlist.find_namesake(row["name"], row["group_name"] or "")
+            if channel is not None:
+                moves[table].append({**dict(row), "url": channel.url})
+                moved[row["url"]] = channel.url
+    _rewrite(conn, moves)
+    # So that the next start still resumes, even if nothing plays before then.
+    conn.executemany(
+        "UPDATE settings SET value = ? WHERE key = 'last_channel_url' AND value = ?",
+        [(new, old) for old, new in moved.items()],
+    )
+    return moved
+
+
+def _rewrite(conn: sqlite3.Connection, moves: dict[str, list[dict]]) -> None:
+    """Replace each changed row by its new form, merging rows that end up equal."""
     for table, changed in moves.items():
         conn.executemany(f"DELETE FROM {table} WHERE rowid = ?", [(row["row_id"],) for row in changed])
 

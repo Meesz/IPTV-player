@@ -251,6 +251,11 @@ class PlaylistController(QObject):
                 logger.error("Could not update the saved data of the loaded source: %s", type(exc).__name__)
                 # Not error_occurred: the load itself succeeded and must carry on.
                 self.save_failed.emit(str(exc))
+            try:
+                self.service.relink_saved_rows(playlist)
+            except Exception as exc:
+                logger.error("Could not update saved stream addresses: %s", type(exc).__name__)
+                self.save_failed.emit(str(exc))
             self.playlist_loaded.emit(playlist)
 
     def _on_task_failed(self, task_id: int, message: str) -> None:

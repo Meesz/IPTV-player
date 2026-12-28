@@ -2,9 +2,16 @@ import logging
 from collections.abc import Sequence
 
 from core.errors import RepositoryError
-from core.models import PlaylistReference, PlaylistSourceType, XtreamCredentials
+from core.models import Playlist, PlaylistReference, PlaylistSourceType, XtreamCredentials
 from core.redaction import redact_identity
-from infra.db.source_data import Rebind, count_source_data, delete_source_data, move_source_data
+from infra.db.source_data import (
+    Rebind,
+    count_source_data,
+    delete_source_data,
+    has_unlisted_data,
+    move_source_data,
+    relink_source_data,
+)
 from infra.db.sqlite_connection import SQLiteConnection
 
 logger = logging.getLogger(__name__)
@@ -51,6 +58,21 @@ class PlaylistRepository:
             logger.error("Failed to update the saved data of a %s source: %s", new.source_type.value, exc)
             raise RepositoryError(
                 "Your favorites and history could not be moved to the updated source. Reload it to try again."
+            ) from exc
+
+    def has_unlisted_data(self, identities: list[str], playlist: Playlist) -> bool:
+        with self.db.get_connection() as conn:
+            return has_unlisted_data(conn, identities, playlist)
+
+    def relink_source_data(self, playlist: Playlist) -> dict[str, str]:
+        try:
+            with self.db.transaction() as conn:
+                return relink_source_data(conn, playlist)
+        except Exception as exc:
+            logger.error("Failed to update saved stream addresses: %s", type(exc).__name__)
+            raise RepositoryError(
+                "Your favorites and history could not be updated to the new channel addresses. "
+                "Reload the source to try again."
             ) from exc
 
     def _rebind_entry(self, conn, old: PlaylistReference, new: PlaylistReference) -> None:

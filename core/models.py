@@ -295,6 +295,10 @@ class Playlist:
     _url_index: dict[str, Channel] = field(default_factory=dict)
     # Folded name and group per channel object, filled by the search; it goes when the playlist does.
     search_texts: dict[int, str] = field(default_factory=dict, repr=False, compare=False)
+    # Old to new stream URL of the saved rows that were moved to it after this load.
+    relinked_urls: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
+    # (name, group) to its one channel, or None when several URLs carry it; built when first needed.
+    _namesakes: dict[tuple[str, str], Channel | None] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         self._rebuild_indexes()
@@ -316,9 +320,11 @@ class Playlist:
 
         self._url_index[channel.url] = channel
         self.search_texts.clear()
+        self._namesakes = None
 
     def _rebuild_indexes(self) -> None:
         self.search_texts.clear()
+        self._namesakes = None
         self._categories.clear()
         self._categories_set.clear()
         self._url_index.clear()
@@ -342,6 +348,22 @@ class Playlist:
             return last
         matches = (channel for channel in reversed(self.channels) if channel.url == url)
         return max(matches, key=lambda channel: (channel.name == name, channel.group == group))
+
+    def find_namesake(self, name: str, group: str) -> Channel | None:
+        """The channel called ``name`` in ``group``, only if there is no doubt which one it is."""
+        if self._namesakes is None:
+            index: dict[tuple[str, str], Channel | None] = {}
+            for channel in self.channels:
+                key = (channel.name, channel.group)
+                first = index.setdefault(key, channel)
+                if first is not None and first.url != channel.url:
+                    index[key] = None
+            self._namesakes = index
+        return self._namesakes.get((name, group)) if name else None
+
+    def locate(self, url: str, name: str, group: str) -> Channel | None:
+        """A remembered channel as this source lists it now, whose stream URL may have changed."""
+        return self.find_channel(self.relinked_urls.get(url, url), name, group) or self.find_namesake(name, group)
 
 
 @dataclass
