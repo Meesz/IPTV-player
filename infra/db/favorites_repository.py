@@ -53,9 +53,9 @@ class FavoritesRepository:
                         name=row["name"],
                         url=row["url"],
                         playlist_path=row["playlist_path"] or "",
-                        group=row["group_name"],
-                        logo=row["logo"],
-                        epg_id=row["epg_id"],
+                        group=row["group_name"] or "",
+                        logo=row["logo"] or "",
+                        epg_id=row["epg_id"] or "",
                     )
                     for row in cursor.fetchall()
                 ]

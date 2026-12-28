@@ -1,6 +1,6 @@
 import logging
 import os
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import CancelledError
 from pathlib import Path
 
@@ -49,6 +49,7 @@ class PlaylistService:
         )
 
         if normalized.source_type == PlaylistSourceType.FILE:
+            self._ensure_file(normalized.path)
             playlist = self._load_from_file(
                 normalized,
                 progress_callback=progress_callback,
@@ -93,8 +94,28 @@ class PlaylistService:
         source: PlaylistReference | str,
         is_url: bool | None = None,
     ) -> None:
+        """Remove a source together with its favorites and history."""
         reference = self._resolve_reference(source, is_url=is_url)
         self.repository.delete_playlist(self._normalize_reference(reference).source_identity)
+
+    def source_data_counts(
+        self,
+        source: PlaylistReference | str,
+        is_url: bool | None = None,
+    ) -> tuple[int, int]:
+        """Return ``(favorites, history entries)`` that removing the source would delete."""
+        reference = self._resolve_reference(source, is_url=is_url)
+        return self.repository.count_source_data(self._normalize_reference(reference).source_identity)
+
+    def rebind_source(self, old: PlaylistReference, new: PlaylistReference) -> None:
+        """Keep favorites, history and restart state with a source whose identity or account changed."""
+        self.repository.rebind_source(self._normalize_reference(old), self._normalize_reference(new))
+
+    def rebind_loaded_source(self, playlist: Playlist) -> None:
+        """After a successful Xtream load, bring saved data up to the address and password that worked."""
+        reference = playlist.source_reference
+        if reference is not None and reference.source_type == PlaylistSourceType.XTREAM:
+            self.rebind_source(playlist.replaced_reference or reference, reference)
 
     def get_saved_playlists(self) -> list[PlaylistReference]:
         return self.repository.get_playlists()
@@ -162,15 +183,38 @@ class PlaylistService:
         playlists: list[PlaylistReference],
         *,
         active_playlist_path: str = "",
-    ) -> None:
-        current_playlists = self.repository.get_playlists()
+        previous_identities: Mapping[str, str] | None = None,
+    ) -> str:
+        """Replace the library and return the active source's identity, which an edit may have changed.
+
+        ``previous_identities`` maps the identity an edited entry had to the one it has now; its
+        favorites and history move with it. Passing a mapping (empty if nothing was edited) also
+        states that any other entry missing from ``playlists`` was removed, so its favorites and
+        history are deleted. Without a mapping nothing is deleted.
+        """
+        current = {item.source_identity: item for item in self.repository.get_playlists()}
         normalized_playlists = self._normalize_references(playlists)
-        if active_playlist_path:
-            current_paths = {item.source_identity for item in current_playlists}
-            next_paths = {item.source_identity for item in normalized_playlists}
-            if active_playlist_path in current_paths and active_playlist_path not in next_paths:
-                raise ValidationError("Cannot remove the active playlist from the library")
-        self.repository.import_playlists(normalized_playlists)
+        upcoming = {item.source_identity: item for item in normalized_playlists}
+        moved = {old: new for old, new in (previous_identities or {}).items() if old in current and new in upcoming}
+        active = moved.get(active_playlist_path, active_playlist_path)
+        if active_playlist_path in current and active not in upcoming:
+            raise ValidationError("Cannot remove the active playlist from the library")
+
+        rebinds = [(current[old], upcoming[new]) for old, new in moved.items()]
+        # An entry that kept its identity may still have a new password.
+        rebinds += [
+            (current[identity], item)
+            for identity, item in upcoming.items()
+            if identity in current
+            and identity not in moved
+            and item.source_type == PlaylistSourceType.XTREAM
+            and current[identity].normalized_xtream() != item.normalized_xtream()
+        ]
+        removed = []
+        if previous_identities is not None:
+            removed = [identity for identity in current if identity not in upcoming and identity not in moved]
+        self.repository.save_playlists(normalized_playlists, rebinds=rebinds, removed=removed)
+        return active
 
     def update_playlist_metadata(
         self,
@@ -197,17 +241,33 @@ class PlaylistService:
         *,
         existing_keys: set[tuple[str, ...]] | None = None,
     ) -> PlaylistReference:
+        """Validate an entry that is being added, edited or tested; a playlist file must exist."""
         normalized = self._normalize_reference(reference)
+        if normalized.source_type == PlaylistSourceType.FILE:
+            self._ensure_file(normalized.path)
         if existing_keys is not None:
-            key = normalized.identity_key()
-            if key in existing_keys:
-                source = normalized.source_type.value.upper()
-                summary = normalized.source_summary()
-                if normalized.source_type == PlaylistSourceType.URL:
-                    summary = redact_url(summary)
-                raise ValidationError(f"Duplicate playlist {source}: {summary}")
-            existing_keys.add(key)
+            self._claim_identity(normalized, existing_keys)
         return normalized
+
+    @staticmethod
+    def _claim_identity(reference: PlaylistReference, existing_keys: set[tuple[str, ...]]) -> None:
+        key = reference.identity_key()
+        if key in existing_keys:
+            summary = reference.source_summary()
+            if reference.source_type == PlaylistSourceType.URL:
+                summary = redact_url(summary)
+            raise ValidationError(f"Duplicate playlist {reference.source_type.value.upper()}: {summary}")
+        existing_keys.add(key)
+
+    @staticmethod
+    def _ensure_file(path: str) -> None:
+        path_obj = Path(path)
+        if not path_obj.exists():
+            raise ValidationError(
+                f"Playlist file not found: {path}. Reconnect the drive or choose the file again in Playlist Manager."
+            )
+        if not path_obj.is_file():
+            raise ValidationError(f"Playlist path is not a file: {path}. Choose an .m3u or .m3u8 file.")
 
     def probe_playlist_reference(
         self,
@@ -373,6 +433,9 @@ class PlaylistService:
             source_reference=effective_reference,
             channels=channels,
             parse_warnings=warnings,
+            replaced_reference=(
+                reference if effective_reference.source_identity != reference.source_identity else None
+            ),
         )
         self._ensure_not_cancelled(cancel_callback)
         if update_current:
@@ -396,7 +459,9 @@ class PlaylistService:
         seen_keys: set[tuple[str, ...]] = set()
         normalized: list[PlaylistReference] = []
         for playlist in playlists:
-            normalized.append(self.validate_playlist_reference(playlist, existing_keys=seen_keys))
+            reference = self._normalize_reference(playlist)
+            self._claim_identity(reference, seen_keys)
+            normalized.append(reference)
         return normalized
 
     def _normalize_reference(self, reference: PlaylistReference) -> PlaylistReference:
@@ -428,15 +493,8 @@ class PlaylistService:
             )
 
         path = self._normalize_source(reference.path, reference.source_type == PlaylistSourceType.URL)
-        if reference.source_type == PlaylistSourceType.URL:
-            if not is_http_url(path):
-                raise ValidationError(f"Invalid playlist URL: {redact_url(path)}")
-        else:
-            path_obj = Path(path)
-            if not path_obj.exists():
-                raise ValidationError(f"Playlist file not found: {path}")
-            if not path_obj.is_file():
-                raise ValidationError(f"Playlist path is not a file: {path}")
+        if reference.source_type == PlaylistSourceType.URL and not is_http_url(path):
+            raise ValidationError(f"Invalid playlist URL: {redact_url(path)}")
 
         return PlaylistReference(
             name=name,

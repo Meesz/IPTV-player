@@ -20,6 +20,9 @@ class SettingsController(QObject):
     def save_setting(self, key: str, value):
         self.service.save_setting(key, value)
 
+    def reload(self) -> None:
+        self.service.reload()
+
     def save_active_playlist(self, reference: PlaylistReference) -> None:
         """Persist the active playlist as the restart target.
 

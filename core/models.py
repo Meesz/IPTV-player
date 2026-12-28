@@ -1,10 +1,11 @@
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
-from urllib.parse import urlencode, urlparse, urlunparse
+from urllib.parse import quote, urlencode, urlparse, urlunparse
 
 from core.errors import ValidationError
 
@@ -59,6 +60,11 @@ class XtreamCredentials:
             output=self.output.strip().lower() or "ts",
         )
 
+    def stream_url_prefix(self) -> str:
+        """Start of every live stream URL of this account; it carries the password."""
+        creds = self.normalized()
+        return f"{creds.server_url}/live/{quote(creds.username, safe='')}/{quote(creds.password, safe='')}/"
+
     def epg_url(self) -> str:
         """Return the provider's XMLTV guide endpoint; the URL carries the password."""
         creds = self.normalized()
@@ -72,6 +78,27 @@ class XtreamCredentials:
             host = "(invalid server address)"
         host = host.rpartition("@")[2]  # never show a password typed into the address
         return f"{host} / {self.username.strip()} / {self.output.strip().lower() or 'ts'}"
+
+
+def stream_url_rebinder(old: XtreamCredentials, new: XtreamCredentials) -> Callable[[str], str]:
+    """Return a function moving live stream URLs of account ``old`` to ``new``; other URLs pass through.
+
+    Whatever password a URL carries is replaced, so one left over from an earlier change follows too.
+    """
+    account = old.normalized()
+    user_prefix = f"{account.server_url}/live/{quote(account.username, safe='')}/"
+    new_prefix, new_output = new.stream_url_prefix(), new.normalized().output
+
+    def rebind(url: str) -> str:
+        if not url.startswith(user_prefix):
+            return url
+        _password, separator, stream = url[len(user_prefix) :].partition("/")
+        stream_id, dot, extension = stream.rpartition(".")
+        if not separator or "/" in stream or not dot or extension not in {"ts", "m3u8"}:
+            return url
+        return f"{new_prefix}{stream_id}.{new_output}"
+
+    return rebind
 
 
 @dataclass
@@ -239,6 +266,8 @@ class Playlist:
     parse_warnings: list[ParseWarning] = field(default_factory=list)
     last_updated: int | None = None
     epg_url: str = ""  # guide URL advertised by the playlist header
+    # The reference that was loaded, when the load changed its identity (HTTP upgraded to HTTPS).
+    replaced_reference: PlaylistReference | None = None
 
     # Internal indexes for faster lookups
     _categories: dict[str, list[Channel]] = field(default_factory=dict)

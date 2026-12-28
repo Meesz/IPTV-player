@@ -101,6 +101,13 @@ class SQLiteConnection:
         finally:
             conn.close()
 
+    @contextmanager
+    def transaction(self) -> Generator[sqlite3.Connection, None, None]:
+        """A connection holding the write lock: everything inside commits together or not at all."""
+        with self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+
     @staticmethod
     def _apply_connection_pragmas(conn: sqlite3.Connection) -> None:
         """Per-connection PRAGMAs; these do not persist in the database file."""
@@ -185,6 +192,7 @@ class SQLiteConnection:
                 )
                 self._ensure_playlists_table(conn)
                 self._ensure_favorites_table(conn)
+                self._import_leftover_tables(conn)
                 logger.info("Database initialized successfully")
         except Exception as e:
             logger.error(f"Failed to initialize database: {e}")
@@ -198,7 +206,8 @@ class SQLiteConnection:
             return
 
         with _atomic(conn):
-            conn.execute("ALTER TABLE favorites RENAME TO favorites_legacy")
+            # Not "favorites_legacy": an interrupted older upgrade may still hold that name.
+            conn.execute("ALTER TABLE favorites RENAME TO favorites_migrating")
             conn.execute(
                 """
                 CREATE TABLE favorites (
@@ -218,13 +227,51 @@ class SQLiteConnection:
                 """
                 INSERT INTO favorites (name, url, playlist_path, group_name, logo, epg_id)
                 SELECT name, url, '', group_name, logo, epg_id
-                FROM favorites_legacy
+                FROM favorites_migrating
                 """
             )
-            conn.execute("DROP TABLE favorites_legacy")
+            conn.execute("DROP TABLE favorites_migrating")
+
+    @classmethod
+    def _import_leftover_tables(cls, conn: sqlite3.Connection) -> None:
+        """Recover rows stranded in ``*_legacy`` tables by an upgrade that was interrupted."""
+        tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        leftover = tables & {"favorites_legacy", "playlists_legacy"}
+        if not leftover:
+            return
+        try:
+            with _atomic(conn):
+                if "favorites_legacy" in leftover:
+                    cls._copy_leftover_favorites(conn)
+                    conn.execute("DROP TABLE favorites_legacy")
+                if "playlists_legacy" in leftover:
+                    cls._copy_legacy_playlists(conn, "playlists_legacy")
+                    conn.execute("DROP TABLE playlists_legacy")
+        except sqlite3.Error as exc:
+            # The app works without these rows, so keep them and retry at the next start.
+            logger.warning("Could not recover data from an interrupted upgrade: %s", exc)
 
     @staticmethod
-    def _ensure_playlists_table(conn: sqlite3.Connection) -> None:
+    def _copy_leftover_favorites(conn: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(favorites_legacy)")}
+        path, group, logo, epg_id = (
+            f"l.{column}" if column in columns else "''" for column in ("playlist_path", "group_name", "logo", "epg_id")
+        )
+        # A legacy row without a source is a duplicate of the same URL starred again under any source.
+        conn.execute(
+            f"""
+            INSERT OR IGNORE INTO favorites (name, url, playlist_path, group_name, logo, epg_id)
+            SELECT COALESCE(l.name, ''), l.url, COALESCE({path}, ''), {group}, {logo}, {epg_id}
+            FROM favorites_legacy AS l
+            WHERE l.url IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM favorites AS f
+                WHERE f.url = l.url AND COALESCE({path}, '') IN ('', f.playlist_path)
+            )
+            """
+        )
+
+    @classmethod
+    def _ensure_playlists_table(cls, conn: sqlite3.Connection) -> None:
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(playlists)").fetchall()}
         if not columns:
             with _atomic(conn):
@@ -245,70 +292,73 @@ class SQLiteConnection:
             )
             return
 
+        # One transaction: a failure rolls back to the old table so the next
+        # start retries instead of finding a half-migrated database.
+        with _atomic(conn):
+            conn.execute("ALTER TABLE playlists RENAME TO playlists_migrating")
+            conn.execute(_CREATE_PLAYLISTS_SQL)
+            conn.execute(_CREATE_PLAYLISTS_INDEX_SQL)
+            cls._copy_legacy_playlists(conn, "playlists_migrating")
+            conn.execute("DROP TABLE playlists_migrating")
+
+    @staticmethod
+    def _copy_legacy_playlists(conn: sqlite3.Connection, table: str) -> None:
+        """Copy rows of a pre-``source_identity`` playlists table into the current one."""
+        columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
         select_fields = [
-            "id",
             "name",
             "path",
-            "COALESCE(is_url, 0) AS is_url",
+            "COALESCE(is_url, 0) AS is_url" if "is_url" in columns else "0 AS is_url",
             "channel_count" if "channel_count" in columns else "0 AS channel_count",
             "last_loaded_at" if "last_loaded_at" in columns else "'' AS last_loaded_at",
             "last_status" if "last_status" in columns else "'' AS last_status",
             "last_error" if "last_error" in columns else "'' AS last_error",
         ]
-        legacy_rows = conn.execute(f"SELECT {', '.join(select_fields)} FROM playlists").fetchall()
+        legacy_rows = conn.execute(f"SELECT {', '.join(select_fields)} FROM {table}").fetchall()
 
         skipped_duplicates = 0
-        # One transaction: a failure rolls back to the legacy table so the next
-        # start retries instead of finding a half-migrated database.
-        with _atomic(conn):
-            conn.execute("ALTER TABLE playlists RENAME TO playlists_legacy")
-            conn.execute(_CREATE_PLAYLISTS_SQL)
-            conn.execute(_CREATE_PLAYLISTS_INDEX_SQL)
-
-            for row in legacy_rows:
-                source_type = "url" if row["is_url"] else "file"
-                normalized_path = str(row["path"] or "").strip()
-                if source_type == "file" and normalized_path:
-                    # Use abspath (not Path.resolve) so migrated identities match the
-                    # runtime identity produced by PlaylistReference.normalized_path();
-                    # resolve() follows symlinks and would orphan migrated rows.
-                    normalized_path = os.path.abspath(normalized_path)
-                source_identity = f"{source_type}::{normalized_path}"
-                # INSERT OR IGNORE: distinct legacy paths can collapse to one identity
-                # (e.g. "a.m3u" and "sub/../a.m3u"). Dropping the duplicate keeps the
-                # migration non-fatal instead of aborting startup and locking the user
-                # out of the entire database.
-                cursor = conn.execute(
-                    """
-                    INSERT OR IGNORE INTO playlists (
-                        name,
-                        source_type,
-                        path,
-                        is_url,
-                        source_identity,
-                        channel_count,
-                        last_loaded_at,
-                        last_status,
-                        last_error
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        row["name"],
-                        source_type,
-                        normalized_path,
-                        row["is_url"],
-                        source_identity,
-                        row["channel_count"],
-                        row["last_loaded_at"],
-                        row["last_status"],
-                        row["last_error"],
-                    ),
+        for row in legacy_rows:
+            source_type = "url" if row["is_url"] else "file"
+            normalized_path = str(row["path"] or "").strip()
+            if source_type == "file" and normalized_path:
+                # Use abspath (not Path.resolve) so migrated identities match the
+                # runtime identity produced by PlaylistReference.normalized_path();
+                # resolve() follows symlinks and would orphan migrated rows.
+                normalized_path = os.path.abspath(normalized_path)
+            source_identity = f"{source_type}::{normalized_path}"
+            # INSERT OR IGNORE: distinct legacy paths can collapse to one identity
+            # (e.g. "a.m3u" and "sub/../a.m3u"). Dropping the duplicate keeps the
+            # migration non-fatal instead of aborting startup and locking the user
+            # out of the entire database.
+            cursor = conn.execute(
+                """
+                INSERT OR IGNORE INTO playlists (
+                    name,
+                    source_type,
+                    path,
+                    is_url,
+                    source_identity,
+                    channel_count,
+                    last_loaded_at,
+                    last_status,
+                    last_error
                 )
-                if cursor.rowcount == 0:
-                    skipped_duplicates += 1
-
-            conn.execute("DROP TABLE playlists_legacy")
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row["name"] or "",
+                    source_type,
+                    normalized_path,
+                    row["is_url"],
+                    source_identity,
+                    row["channel_count"] or 0,
+                    row["last_loaded_at"] or "",
+                    row["last_status"] or "",
+                    row["last_error"] or "",
+                ),
+            )
+            if cursor.rowcount == 0:
+                skipped_duplicates += 1
 
         if skipped_duplicates:
             logger.warning(

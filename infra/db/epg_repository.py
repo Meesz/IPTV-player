@@ -103,10 +103,10 @@ class EPGRepository:
                 row = cursor.fetchone()
                 if row:
                     return Program(
-                        title=row["title"],
+                        title=row["title"] or "",
                         start_time=datetime.fromtimestamp(row["start_time"], tz=UTC),
                         end_time=datetime.fromtimestamp(row["end_time"], tz=UTC),
-                        description=row["description"],
+                        description=row["description"] or "",
                     )
             return None
         except Exception as exc:
@@ -144,10 +144,10 @@ class EPGRepository:
                 )
                 return [
                     Program(
-                        title=row["title"],
+                        title=row["title"] or "",
                         start_time=datetime.fromtimestamp(row["start_time"], tz=UTC),
                         end_time=datetime.fromtimestamp(row["end_time"], tz=UTC),
-                        description=row["description"],
+                        description=row["description"] or "",
                     )
                     for row in cursor.fetchall()
                 ]

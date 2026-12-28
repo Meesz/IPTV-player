@@ -23,7 +23,7 @@ class SettingsRepository:
             with self.db.get_connection() as conn:
                 cursor = conn.execute("SELECT value FROM settings WHERE key = ?", (key,))
                 row = cursor.fetchone()
-                return row["value"] if row else default
+                return default if row is None or row["value"] is None else row["value"]
         except Exception as exc:
             logger.error("Failed to get setting %s: %s", key, exc)
             raise RepositoryError(f"Failed to read setting '{key}'") from exc

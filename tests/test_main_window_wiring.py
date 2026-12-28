@@ -147,6 +147,24 @@ def test_loading_playlist_populates_list_settings_and_library(loaded_window, db_
     assert saved.path == str(playlist_file)
 
 
+def test_pending_channel_follows_a_source_upgraded_to_https(loaded_window):
+    old, new = (
+        PlaylistReference(
+            name="Provider",
+            source_type=PlaylistSourceType.XTREAM,
+            xtream=XtreamCredentials(f"{scheme}://host.example", "ann", "pw"),
+        )
+        for scheme in ("http", "https")
+    )
+    loaded_window._pending_channel_url = "http://host.example/live/ann/pw/7.ts"
+
+    loaded_window._persist_playlist_state(
+        Playlist(source_path=new.source_identity, source_reference=new, replaced_reference=old)
+    )
+
+    assert loaded_window._pending_channel_url == "https://host.example/live/ann/pw/7.ts"
+
+
 def test_activating_channel_logs_name_but_never_stream_url(qapp, make_window, db_path, playlist_file, caplog):
     with caplog.at_level(logging.DEBUG):
         window = make_window(db_path)

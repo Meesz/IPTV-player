@@ -174,10 +174,7 @@ class XtreamClient:
         skipped_invalid = 0
         # Normalize credentials and build the invariant URL parts once per fetch.
         stream_credentials = credentials.normalized()
-        url_prefix = (
-            f"{stream_credentials.server_url}/live/"
-            f"{quote(stream_credentials.username, safe='')}/{quote(stream_credentials.password, safe='')}/"
-        )
+        url_prefix = stream_credentials.stream_url_prefix()
         url_suffix = f".{stream_credentials.output}"
         for item in items:
             if not isinstance(item, dict):

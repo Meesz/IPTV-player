@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Mapping
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, pyqtSignal
@@ -127,17 +128,27 @@ class PlaylistController(QObject):
         playlists: list[PlaylistReference],
         *,
         active_playlist_path: str = "",
-    ) -> bool:
+        previous_identities: Mapping[str, str] | None = None,
+    ) -> str | None:
+        """Save the library; return the active identity (it may have changed), or None on failure."""
         try:
-            self.service.import_playlists(
+            return self.service.import_playlists(
                 playlists,
                 active_playlist_path=active_playlist_path,
+                previous_identities=previous_identities,
             )
-            return True
         except Exception as exc:
             logger.exception("Failed to import %s playlists", len(playlists))
             self.error_occurred.emit(str(exc))
-            return False
+            return None
+
+    def source_data_counts(self, reference: PlaylistReference) -> tuple[int, int]:
+        """Return ``(favorites, history entries)`` saved for a source; zeros if they cannot be read."""
+        try:
+            return self.service.source_data_counts(reference)
+        except (ValidationError, RepositoryError) as exc:
+            logger.warning("Could not count the saved data of a source: %s", type(exc).__name__)
+            return 0, 0
 
     def validate_playlist_reference(self, reference: PlaylistReference) -> PlaylistReference | None:
         validated, error = self.validate_playlist_reference_detailed(reference)
@@ -201,6 +212,12 @@ class PlaylistController(QObject):
             return
         if isinstance(playlist, Playlist):
             self.service.set_current_playlist(playlist)
+            # Before the channels are shown, so favorites and history are already in place.
+            try:
+                self.service.rebind_loaded_source(playlist)
+            except Exception as exc:
+                logger.error("Could not update the saved data of the loaded source: %s", type(exc).__name__)
+                self.error_occurred.emit(str(exc))
             self.playlist_loaded.emit(playlist)
 
     def _on_task_failed(self, task_id: int, message: str) -> None:

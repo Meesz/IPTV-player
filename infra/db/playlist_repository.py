@@ -1,27 +1,85 @@
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 
 from core.errors import RepositoryError
 from core.models import PlaylistReference, PlaylistSourceType, XtreamCredentials
 from core.redaction import redact_identity
+from infra.db.source_data import Rebind, count_source_data, delete_source_data, move_source_data
 from infra.db.sqlite_connection import SQLiteConnection
 
 logger = logging.getLogger(__name__)
+
+_KNOWN_TYPES = tuple(source_type.value for source_type in PlaylistSourceType)
 
 
 class PlaylistRepository:
     def __init__(self, db: SQLiteConnection):
         self.db = db
 
-    def save_playlists(self, playlists: Sequence[PlaylistReference]) -> None:
+    def save_playlists(
+        self,
+        playlists: Sequence[PlaylistReference],
+        *,
+        rebinds: Sequence[Rebind] = (),
+        removed: Sequence[str] = (),
+    ) -> None:
+        """Replace the library; in the same transaction move or delete the data of changed sources."""
         try:
-            with self.db.get_connection() as conn:
-                conn.execute("DELETE FROM playlists")
+            with self.db.transaction() as conn:
+                move_source_data(conn, rebinds)
+                delete_source_data(conn, removed)
+                # Entries of a type this version does not know are kept as they are.
+                conn.execute("DELETE FROM playlists WHERE source_type IN (?, ?, ?)", _KNOWN_TYPES)
                 for playlist in playlists:
                     self._insert_playlist(conn, playlist)
         except Exception as exc:
             logger.error("Failed to save playlists: %s", exc)
-            raise RepositoryError("Failed to save playlists") from exc
+            raise RepositoryError(
+                "The playlist library could not be saved, so nothing was changed. Try again."
+            ) from exc
+
+    def rebind_source(self, old: PlaylistReference, new: PlaylistReference) -> None:
+        """Move a source to a new identity or account, with everything saved for it, or not at all."""
+        rebinds = [(old, new)]
+        if old.source_identity != new.source_identity:
+            rebinds.append((new, new))  # rows already there may still carry an older password
+        try:
+            with self.db.transaction() as conn:
+                move_source_data(conn, rebinds)
+                self._rebind_entry(conn, old, new)
+        except Exception as exc:
+            logger.error("Failed to update the saved data of a %s source: %s", new.source_type.value, exc)
+            raise RepositoryError(
+                "Your favorites and history could not be moved to the updated source. Reload it to try again."
+            ) from exc
+
+    def _rebind_entry(self, conn, old: PlaylistReference, new: PlaylistReference) -> None:
+        """Update the library row; if the new identity is already listed, that row remains."""
+        identity = old.source_identity
+        if identity != new.source_identity:
+            listed = conn.execute("SELECT 1 FROM playlists WHERE source_identity = ?", (new.source_identity,))
+            if listed.fetchone():
+                conn.execute("DELETE FROM playlists WHERE source_identity = ?", (identity,))
+                identity = new.source_identity
+        # Name and load metadata stay; values[1:9] are the connection fields.
+        values = self._playlist_values(new)
+        conn.execute(
+            """
+            UPDATE playlists
+            SET source_type = ?, path = ?, is_url = ?, source_identity = ?,
+                xtream_server_url = ?, xtream_username = ?, xtream_password = ?, xtream_output = ?
+            WHERE source_identity = ?
+            """,
+            (*values[1:9], identity),
+        )
+
+    def count_source_data(self, identity: str) -> tuple[int, int]:
+        try:
+            with self.db.get_connection() as conn:
+                return count_source_data(conn, identity)
+        except Exception as exc:
+            logger.error("Failed to count saved data of a source: %s", exc)
+            raise RepositoryError("Failed to count favorites and history") from exc
 
     def get_playlists(self) -> list[PlaylistReference]:
         try:
@@ -49,7 +107,11 @@ class PlaylistRepository:
                         name COLLATE NOCASE ASC
                     """
                 )
-                return [self._row_to_reference(row) for row in cursor.fetchall()]
+                rows = cursor.fetchall()
+                known = [row for row in rows if row["source_type"] in _KNOWN_TYPES]
+                if len(known) < len(rows):
+                    logger.warning("Skipped %s playlist(s) of an unknown type; they are kept", len(rows) - len(known))
+                return [self._row_to_reference(row) for row in known]
         except Exception as exc:
             logger.error("Failed to load playlists: %s", exc)
             raise RepositoryError("Failed to load playlists") from exc
@@ -95,8 +157,10 @@ class PlaylistRepository:
             raise RepositoryError("Failed to upsert playlist") from exc
 
     def delete_playlist(self, identity: str) -> None:
+        """Remove a source together with its favorites and history."""
         try:
-            with self.db.get_connection() as conn:
+            with self.db.transaction() as conn:
+                delete_source_data(conn, [identity])
                 conn.execute(
                     "DELETE FROM playlists WHERE source_identity = ?",
                     (identity,),
@@ -130,15 +194,12 @@ class PlaylistRepository:
                     (identity,),
                 )
                 row = cursor.fetchone()
-                if not row:
+                if not row or row["source_type"] not in _KNOWN_TYPES:
                     return None
                 return self._row_to_reference(row)
         except Exception as exc:
             logger.error("Failed to load playlist %s: %s", redact_identity(identity), exc)
             raise RepositoryError("Failed to load playlist") from exc
-
-    def import_playlists(self, playlists: Iterable[PlaylistReference]) -> None:
-        self.save_playlists(list(playlists))
 
     def update_playlist_metadata(
         self,

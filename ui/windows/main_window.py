@@ -19,7 +19,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from core.models import Channel, Playlist, PlaylistReference, PlaylistSourceType, Program
+from core.models import Channel, Playlist, PlaylistReference, PlaylistSourceType, Program, stream_url_rebinder
 from ui.controllers.background_tasks import wait_for_background_tasks
 from ui.controllers.epg_controller import EPGController
 from ui.controllers.favorites_controller import FavoritesController
@@ -419,6 +419,12 @@ class MainWindow(QMainWindow):
         reference = playlist.source_reference
         if reference is None:
             return
+        # Loading may have rebound the source, which rewrites saved settings behind the cache.
+        self.settings_controller.reload()
+        if reference.source_type == PlaylistSourceType.XTREAM and self._pending_channel_url:
+            previous = playlist.replaced_reference or reference
+            rebind = stream_url_rebinder(previous.normalized_xtream(), reference.normalized_xtream())
+            self._pending_channel_url = rebind(self._pending_channel_url)
         self.settings_controller.save_active_playlist(reference)
 
         existing_reference = self.playlist_controller.get_saved_playlist_by_identity(reference.source_identity)
