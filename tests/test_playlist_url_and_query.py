@@ -54,7 +54,7 @@ def _install_get(monkeypatch, responses):
             raise item
         return item
 
-    monkeypatch.setattr("core.services.playlist_service.requests.get", fake_get)
+    monkeypatch.setattr("core.bounded_download.requests.get", fake_get)
     return calls
 
 

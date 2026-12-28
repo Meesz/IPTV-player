@@ -264,7 +264,7 @@ def test_relative_urls_resolve_against_the_playlist_directory(tmp_path):
 def _url_load(monkeypatch, tmp_path, body: str, served_from: str):
     response = FakeResponse(body.encode())
     response.url = served_from  # type: ignore[attr-defined]
-    monkeypatch.setattr("core.services.playlist_service.requests.get", lambda url, **_kwargs: response)
+    monkeypatch.setattr("core.bounded_download.requests.get", lambda url, **_kwargs: response)
     service = PlaylistService(PlaylistRepository(SQLiteConnection(db_path=tmp_path / "p.sqlite")))
     reference = PlaylistReference(
         name="My Source", path="http://a.example/list.m3u", source_type=PlaylistSourceType.URL

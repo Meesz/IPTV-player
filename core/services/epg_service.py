@@ -3,15 +3,11 @@ from collections.abc import Callable
 from concurrent.futures import CancelledError
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlparse
-
-import requests
-from requests.exceptions import RequestException, Timeout
 
 from core import limits
-from core.bounded_download import USER_AGENT, read_bounded, temporary_download
-from core.errors import NetworkError, ParsingError, RepositoryError
-from core.models import EPGChannel, ParseWarning, Program
+from core.bounded_download import download, temporary_download
+from core.errors import NetworkError, ParsingError, RepositoryError, ValidationError
+from core.models import EPGChannel, ParseWarning, Program, normalize_guide_id
 from core.redaction import redact_text, redact_url
 from infra.db.epg_repository import EPGRepository
 from infra.parsers.epg_parser import EPGParser
@@ -32,6 +28,17 @@ class EPGService:
         progress_callback: Callable[[str], None] | None = None,
         cancel_callback: Callable[[], bool] | None = None,
     ) -> None:
+        self._load(path, path, progress_callback=progress_callback, cancel_callback=cancel_callback)
+
+    def _load(
+        self,
+        path: str,
+        source: str,
+        *,
+        progress_callback: Callable[[str], None] | None,
+        cancel_callback: Callable[[], bool] | None,
+    ) -> None:
+        """Load the file at ``path``; messages call it ``source`` (never a temporary path)."""
         path_obj = Path(path)
         if not path_obj.exists():
             raise FileNotFoundError(f"EPG file not found: {path}")
@@ -45,10 +52,10 @@ class EPGService:
         except (CancelledError, ParsingError):
             raise
         except ValueError as exc:
-            logger.error("Failed to load EPG file %s: %s", path, exc)
-            raise ParsingError(f"Failed to parse EPG file: {path}") from exc
+            logger.error("Failed to load EPG file %s: %s", source, exc)
+            raise ParsingError(f"Failed to parse EPG file {source}: {exc}") from exc
         except Exception as exc:
-            logger.error("Unexpected EPG parser failure for %s: %s", path, exc)
+            logger.error("Unexpected EPG parser failure for %s: %s", source, exc)
             raise
 
         try:
@@ -59,7 +66,7 @@ class EPGService:
                 cancel_callback=cancel_callback,
             )
         except RepositoryError:
-            logger.error("Failed to persist EPG data for %s", path)
+            logger.error("Failed to persist EPG data for %s", source)
             raise
         self._ensure_not_cancelled(cancel_callback)
         self._channels = parsed_channels
@@ -72,43 +79,30 @@ class EPGService:
         progress_callback: Callable[[str], None] | None = None,
         cancel_callback: Callable[[], bool] | None = None,
     ) -> None:
-        response = None
         try:
             self._ensure_not_cancelled(cancel_callback)
             self._emit_progress(progress_callback, "Downloading EPG")
-            response = requests.get(url, timeout=20, stream=True, headers={"User-Agent": USER_AGENT})
-            response.raise_for_status()
-            parsed_url = urlparse(url)
-            suffix = ".xml.gz" if parsed_url.path.endswith(".gz") else ".xml"
-            with temporary_download(suffix) as tmp_path:
-                with tmp_path.open("wb") as tmp_file:
-                    read_bounded(
-                        response,
-                        max_bytes=limits.MAX_EPG_DOWNLOAD_BYTES,
-                        deadline_seconds=limits.EPG_DOWNLOAD_DEADLINE_SECONDS,
-                        description="EPG download",
-                        sink=tmp_file,
-                        cancel_callback=cancel_callback,
-                    )
-                self.load_epg_from_path(
+            # The parser detects gzip from the content, so the suffix does not matter.
+            with temporary_download(".xml") as tmp_path:
+                download(
+                    url,
+                    what="guide",
+                    max_bytes=limits.MAX_EPG_DOWNLOAD_BYTES,
+                    deadline_seconds=limits.EPG_DOWNLOAD_DEADLINE_SECONDS,
+                    path=tmp_path,
+                    cancel_callback=cancel_callback,
+                )
+                self._load(
                     str(tmp_path),
+                    redact_url(url),
                     progress_callback=progress_callback,
                     cancel_callback=cancel_callback,
                 )
-        except (CancelledError, NetworkError):
-            raise
-        except Timeout as exc:
-            raise NetworkError(f"Timed out loading EPG URL: {self._redact_url(url)}") from exc
-        except RequestException as exc:
-            raise NetworkError(f"Failed to download EPG URL: {self._redact_url(url)}") from exc
-        except ParsingError:
+        except (CancelledError, NetworkError, ParsingError, ValidationError):
             raise
         except Exception as exc:
-            logger.error("Unexpected EPG URL load failure (%s): %s", self._redact_url(url), redact_text(str(exc)))
+            logger.error("Unexpected EPG URL load failure (%s): %s", redact_url(url), redact_text(str(exc)))
             raise
-        finally:
-            if response is not None:
-                response.close()
 
     def clear_epg(self) -> None:
         self._channels = {}
@@ -117,8 +111,9 @@ class EPGService:
 
     def get_program_for_channel(self, channel_id: str, current_time=None) -> Program | None:
         current_time = self._normalize_time(current_time)
-        if channel_id in self._channels:
-            return self._channels[channel_id].get_current_program(current_time)
+        loaded = self._channels.get(normalize_guide_id(channel_id))
+        if loaded is not None:
+            return loaded.get_current_program(current_time)
         return self.repository.get_current_program(channel_id, current_time=current_time)
 
     def get_upcoming_programs(
@@ -128,8 +123,9 @@ class EPGService:
         current_time=None,
     ) -> list[Program]:
         current_time = self._normalize_time(current_time)
-        if channel_id in self._channels:
-            return self._channels[channel_id].get_upcoming_programs(
+        loaded = self._channels.get(normalize_guide_id(channel_id))
+        if loaded is not None:
+            return loaded.get_upcoming_programs(
                 current_time=current_time,
                 limit=limit,
             )
@@ -146,18 +142,6 @@ class EPGService:
     @property
     def last_warnings(self) -> list[ParseWarning]:
         return list(self._last_warnings)
-
-    @staticmethod
-    def _redact_url(url: str) -> str:
-        """Mask credentials so EPG source URLs never leak to logs or the UI.
-
-        XMLTV/Xtream EPG endpoints commonly carry credentials either in the query
-        string (``?username=...&password=...``) or as basic-auth userinfo
-        (``http://user:pass@host/...``). Keep the scheme/host/path for diagnostics
-        but redact the password in both forms so it cannot reach the log file or an
-        error notification.
-        """
-        return redact_url(url)
 
     @staticmethod
     def _emit_progress(

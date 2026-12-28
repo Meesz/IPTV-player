@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from itertools import batched
 
 from core.errors import RepositoryError
-from core.models import Program
+from core.models import Program, normalize_guide_id
 from infra.db.sqlite_connection import SQLiteConnection
 
 logger = logging.getLogger(__name__)
@@ -32,7 +32,7 @@ class EPGRepository:
         """
         rows = (
             (
-                channel_id,
+                normalize_guide_id(channel_id),
                 int(self._normalize_time(program.start_time).timestamp()),
                 int(self._normalize_time(program.end_time).timestamp()),
                 program.title,
@@ -68,6 +68,11 @@ class EPGRepository:
         if cancelled:
             raise CancelledError("EPG cache save cancelled")
 
+    @staticmethod
+    def _id_forms(channel_id: str) -> tuple[str, str]:
+        """The ID as given (caches from older versions) and as ``save_all`` now stores it."""
+        return channel_id.strip(), normalize_guide_id(channel_id)
+
     def clear(self) -> None:
         try:
             with self.db.get_connection() as conn:
@@ -87,13 +92,13 @@ class EPGRepository:
                 cursor = conn.execute(
                     """
                     SELECT * FROM epg_data
-                    WHERE channel_id = ?
+                    WHERE channel_id IN (?, ?)
                     AND start_time <= ?
                     AND end_time > ?
-                    ORDER BY start_time
+                    ORDER BY start_time DESC
                     LIMIT 1
                     """,
-                    (channel_id, effective_time, effective_time),
+                    (*self._id_forms(channel_id), effective_time, effective_time),
                 )
                 row = cursor.fetchone()
                 if row:
@@ -126,14 +131,16 @@ class EPGRepository:
                     # program is excluded, matching EPGChannel.get_upcoming_programs.
                     # Otherwise the now-playing program would also appear as the first
                     # "upcoming" entry when data is served from the DB cache.
+                    # GROUP BY: an older cache may hold one start under both ID forms.
                     """
                     SELECT * FROM epg_data
-                    WHERE channel_id = ?
+                    WHERE channel_id IN (?, ?)
                     AND start_time > ?
+                    GROUP BY start_time
                     ORDER BY start_time
                     LIMIT ?
                     """,
-                    (channel_id, effective_time, limit),
+                    (*self._id_forms(channel_id), effective_time, limit),
                 )
                 return [
                     Program(

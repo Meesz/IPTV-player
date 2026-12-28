@@ -196,7 +196,7 @@ def test_epg_parse_rejects_wrong_root(tmp_path):
 
 
 def test_epg_parse_reports_malformed_xml_as_value_error(tmp_path):
-    xml = _XMLTV.replace("</tv>", "")
+    xml = "<tv><programme"
 
     with pytest.raises(ValueError, match="Malformed XML in EPG file"):
         EPGParser.parse(_write(tmp_path, xml))
@@ -228,7 +228,7 @@ def test_epg_parse_restores_gc_state(tmp_path, initially_enabled):
 
 
 def test_epg_parse_restores_gc_state_on_error(tmp_path):
-    path = _write(tmp_path, _XMLTV.replace("</tv>", ""))
+    path = _write(tmp_path, "<tv><programme")
     was_enabled = gc.isenabled()
     try:
         gc.enable()

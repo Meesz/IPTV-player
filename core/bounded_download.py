@@ -1,4 +1,4 @@
-"""Bounded reading of streamed ``requests`` responses."""
+"""Downloading with retries and bounded reading of streamed ``requests`` responses."""
 
 from __future__ import annotations
 
@@ -9,16 +9,33 @@ import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
+from dataclasses import dataclass
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlparse
 
-from core.errors import DownloadLimitError
+import requests
+from requests.exceptions import ConnectionError as RequestConnectionError
+from requests.exceptions import HTTPError, RequestException, SSLError, Timeout, TooManyRedirects
+
+from core.errors import DownloadLimitError, NetworkError, ValidationError
 from core.limits import DOWNLOAD_CHUNK_BYTES
+from core.redaction import redact_url
 
 logger = logging.getLogger(__name__)
 
 # Some providers reject the default python-requests User-Agent with 403.
 USER_AGENT = "SimpleIPTVPlayer/1.0"
+
+DOWNLOAD_ATTEMPTS = 3
+# Delay before retry n is BASE * FACTOR ** (n - 1): 0.5 s, then 1 s with three attempts.
+RETRY_BACKOFF_BASE_SECONDS = 0.5
+RETRY_BACKOFF_FACTOR = 2
+# Client errors that may clear up on their own: Request Timeout and Too Many Requests.
+_TRANSIENT_CLIENT_ERRORS = frozenset({408, 429})
+# Module-level hook so tests can avoid real delays.
+_sleep = time.sleep
 
 # Tracked so a forced process exit can still delete files that blocked workers own.
 _temporary_downloads: set[Path] = set()
@@ -48,6 +65,120 @@ def _remove_temporary(path: Path) -> None:
         path.unlink(missing_ok=True)
     except OSError as exc:
         logger.warning("Could not remove temporary download file %s: %s", path, exc)
+
+
+@dataclass(frozen=True)
+class Download:
+    content: bytes  # empty when the body was written to a file
+    final_url: str  # where the body was served from, after redirects
+
+
+def is_http_url(value: str) -> bool:
+    try:
+        parsed = urlparse(value.strip())
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def download(
+    url: str,
+    *,
+    what: str,
+    max_bytes: int,
+    deadline_seconds: float,
+    path: Path | None = None,
+    cancel_callback: Callable[[], bool] | None = None,
+) -> Download:
+    """Download ``url`` into memory, or into ``path``, retrying failures that may clear up.
+
+    ``what`` names the thing for messages ("playlist", "guide"). Raises
+    ``ValidationError`` for an unusable address, ``NetworkError`` when the download
+    fails and ``CancelledError`` once ``cancel_callback`` returns true. Messages and
+    log lines name only the scheme and host.
+    """
+    source = redact_url(url)
+    invalid = f"Invalid {what} URL: {source}. Use an address that starts with http:// or https://."
+    if not is_http_url(url):
+        raise ValidationError(invalid)
+
+    reason = ""
+    status: int | None = None
+    timed_out = False
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            response = requests.get(url, timeout=20, stream=True, headers={"User-Agent": USER_AGENT})
+            try:
+                response.raise_for_status()
+            except BaseException:
+                response.close()
+                raise
+            final_url = getattr(response, "url", "") or url
+            if final_url != url:
+                logger.info("The %s download was redirected to %s", what, redact_url(final_url))
+
+            def read(sink: _ByteSink | None, response: Any = response) -> bytes:
+                return read_bounded(
+                    response,
+                    max_bytes=max_bytes,
+                    deadline_seconds=deadline_seconds,
+                    description=f"{what.capitalize()} download",
+                    sink=sink,
+                    cancel_callback=cancel_callback,
+                )
+
+            if path is None:
+                return Download(read(None), final_url)
+            with path.open("wb") as sink:  # reopened per attempt, dropping a partial body
+                read(sink)
+            return Download(b"", final_url)
+        except RequestException as exc:
+            if isinstance(exc, ValueError):  # requests' InvalidURL and friends
+                raise ValidationError(invalid) from None
+            timed_out = isinstance(exc, Timeout)
+            status = getattr(exc.response, "status_code", None) if isinstance(exc, HTTPError) else None
+            reason = _failure_reason(exc, status)
+            logger.warning(
+                "The %s download failed (%s/%s) for %s: %s", what, attempt, DOWNLOAD_ATTEMPTS, source, reason
+            )
+            if status is not None and 400 <= status < 500 and status not in _TRANSIENT_CLIENT_ERRORS:
+                break
+        if attempt < DOWNLOAD_ATTEMPTS:
+            _ensure_not_cancelled(cancel_callback, what)
+            _sleep(RETRY_BACKOFF_BASE_SECONDS * RETRY_BACKOFF_FACTOR ** (attempt - 1))
+            _ensure_not_cancelled(cancel_callback, what)
+
+    # "from None": the requests exception text holds the full URL and would reach logged tracebacks.
+    if timed_out:
+        raise NetworkError(
+            f"Timed out while downloading {what}: {source}. Check your connection and try again."
+        ) from None
+    advice = (
+        "Check the address and that the account is still active."
+        if status in {401, 403}
+        else "Check the address and try again."
+    )
+    raise NetworkError(f"Failed to download {what}: {source} ({reason}). {advice}") from None
+
+
+def _failure_reason(exc: RequestException, status: int | None) -> str:
+    if status is not None:
+        phrase = next((item.phrase for item in HTTPStatus if item == status), "")
+        return f"HTTP {status} {phrase}".rstrip()
+    if isinstance(exc, Timeout):
+        return "the server did not answer in time"
+    if isinstance(exc, SSLError):
+        return "the secure connection failed"
+    if isinstance(exc, RequestConnectionError):
+        return "could not connect to the server"
+    if isinstance(exc, TooManyRedirects):
+        return "too many redirects"
+    return "the server sent an incomplete or unreadable answer"
+
+
+def _ensure_not_cancelled(cancel_callback: Callable[[], bool] | None, what: str) -> None:
+    if cancel_callback is not None and cancel_callback():
+        raise CancelledError(f"{what.capitalize()} download cancelled")
 
 
 class _ByteSink(Protocol):

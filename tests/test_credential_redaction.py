@@ -14,7 +14,7 @@ from _http import FakeResponse
 
 from core.errors import NetworkError, RepositoryError, ValidationError
 from core.models import PlaylistReference, PlaylistSourceType, XtreamCredentials
-from core.redaction import redact_identity, redact_text, redact_url
+from core.redaction import RedactingFormatter, redact_identity, redact_text, redact_url
 from core.services.epg_service import EPGService
 from core.services.playlist_service import PlaylistService
 from infra.db.playlist_repository import PlaylistRepository
@@ -110,7 +110,7 @@ def test_epg_url_failure_redacts_password_in_log(monkeypatch, caplog):
             return None
 
     monkeypatch.setattr(
-        "core.services.epg_service.requests.get", lambda url, timeout=20, stream=False, headers=None: _Resp()
+        "core.bounded_download.requests.get", lambda url, timeout=20, stream=False, headers=None: _Resp()
     )
     url = f"http://host/xmltv.php?username=alice&password={_SECRET}&type=m3u_plus"
 
@@ -127,36 +127,47 @@ def test_epg_url_network_error_message_is_redacted(monkeypatch):
     def _timeout(url, timeout=20, stream=False, headers=None):
         raise requests.exceptions.Timeout("slow")
 
-    monkeypatch.setattr("core.services.epg_service.requests.get", _timeout)
+    monkeypatch.setattr("core.bounded_download.requests.get", _timeout)
     url = f"http://host/xmltv.php?username=alice&password={_SECRET}"
 
     with pytest.raises(NetworkError) as excinfo:
         service.load_epg_from_url(url)
 
     message = str(excinfo.value)
-    assert _SECRET not in message
-    # urlencode renders the mask as %2A%2A%2A; either form proves redaction.
-    assert "password=%2A%2A%2A" in message or "password=***" in message
+    assert _SECRET not in message and "alice" not in message
+    assert "http://host/…" in message
 
 
-def test_redact_url_preserves_host_and_path():
-    redacted = EPGService._redact_url(f"http://host/xmltv.php?username=alice&password={_SECRET}")
-    assert redacted.startswith("http://host/xmltv.php")
-    assert "username=alice" in redacted
-    assert _SECRET not in redacted
+def test_redirect_target_is_logged_as_host_only(monkeypatch, caplog):
+    response = FakeResponse(_M3U_BODY)
+    response.url = f"http://cdn.example/secret/alice/{_SECRET}/list?token={_SECRET}"  # type: ignore[attr-defined]
+    monkeypatch.setattr("core.bounded_download.requests.get", lambda url, **_kwargs: response)
+
+    with caplog.at_level(logging.DEBUG):
+        _playlist_service().load_playlist(f"http://host/a/alice/{_SECRET}/m3u", is_url=True)
+
+    assert "redirected to http://cdn.example/…" in caplog.text
+    assert _SECRET not in caplog.text
 
 
-def test_redact_url_masks_basic_auth_userinfo():
-    # Password in userinfo, with a query string.
-    with_query = EPGService._redact_url(f"http://alice:{_SECRET}@host:8080/epg.xml?type=m3u")
-    assert _SECRET not in with_query
-    assert "alice:***@host:8080" in with_query
-    assert "type=m3u" in with_query
+def test_formatter_hides_request_paths_logged_by_urllib3():
+    line = f'http://host:80 "GET /secret/alice/{_SECRET}/m3u?type=x HTTP/1.1" 302 0'
+    record = logging.LogRecord("urllib3.connectionpool", logging.DEBUG, __file__, 1, line, (), None)
 
-    # Password in userinfo, no query string (previously returned verbatim).
-    no_query = EPGService._redact_url(f"http://alice:{_SECRET}@host/epg.xml")
-    assert _SECRET not in no_query
-    assert "alice:***@host" in no_query
+    output = RedactingFormatter("%(message)s").format(record)
+
+    assert output == 'http://host:80 "GET /… HTTP/1.1" 302 0'
+
+
+@pytest.mark.parametrize("kind", ["live", "movie", "series", "playlist"])
+def test_formatter_masks_xtream_path_credentials(kind):
+    record = logging.LogRecord(
+        "x", logging.ERROR, __file__, 1, "cannot open http://host:8080/%s/alice/%s/7.ts", (kind, _SECRET), None
+    )
+
+    output = RedactingFormatter("%(message)s").format(record)
+
+    assert output == f"cannot open http://host:8080/{kind}/***/***/7.ts"
 
 
 def test_epg_url_failure_redacts_basic_auth_in_log(monkeypatch, caplog):
@@ -166,7 +177,7 @@ def test_epg_url_failure_redacts_basic_auth_in_log(monkeypatch, caplog):
     def _conn_error(url, timeout=20, stream=False, headers=None):
         raise requests.exceptions.ConnectionError("refused")
 
-    monkeypatch.setattr("core.services.epg_service.requests.get", _conn_error)
+    monkeypatch.setattr("core.bounded_download.requests.get", _conn_error)
     url = f"http://alice:{_SECRET}@host/epg.xml"
 
     with caplog.at_level(logging.DEBUG, logger="core.services.epg_service"), pytest.raises(NetworkError) as excinfo:
@@ -188,7 +199,6 @@ class _NoopRepo:
 
 _M3U_URL = f"http://host/get.php?username=alice&password={_SECRET}&type=m3u_plus"
 _M3U_BODY = b'#EXTM3U\n#EXTINF:-1 tvg-id="a" group-title="News",Channel A\nhttp://stream.example/a.ts\n'
-_MASKS = ("***", "%2A%2A%2A")
 
 
 def _playlist_service() -> PlaylistService:
@@ -211,19 +221,19 @@ def _raise_http_error(url, timeout=20, stream=False, headers=None):
 
 @pytest.mark.parametrize("failure", [_raise_timeout, _raise_connection_error, _raise_http_error])
 def test_m3u_url_failure_does_not_leak_password(monkeypatch, caplog, failure):
-    monkeypatch.setattr("core.services.playlist_service.requests.get", failure)
+    monkeypatch.setattr("core.bounded_download.requests.get", failure)
 
     with caplog.at_level(logging.DEBUG), pytest.raises(NetworkError) as excinfo:
         _playlist_service().load_playlist(_M3U_URL, is_url=True)
 
     assert _SECRET not in caplog.text
     assert _SECRET not in str(excinfo.value)
-    assert any(mask in str(excinfo.value) for mask in _MASKS)
+    assert "http://host/…" in str(excinfo.value)
 
 
 def test_m3u_url_success_does_not_leak_password(monkeypatch, caplog):
     monkeypatch.setattr(
-        "core.services.playlist_service.requests.get",
+        "core.bounded_download.requests.get",
         lambda url, timeout=20, stream=False, headers=None: FakeResponse(_M3U_BODY),
     )
 
@@ -235,7 +245,7 @@ def test_m3u_url_success_does_not_leak_password(monkeypatch, caplog):
 
 
 def test_m3u_url_basic_auth_failure_does_not_leak_password(monkeypatch, caplog):
-    monkeypatch.setattr("core.services.playlist_service.requests.get", _raise_connection_error)
+    monkeypatch.setattr("core.bounded_download.requests.get", _raise_connection_error)
     url = f"http://alice:{_SECRET}@host/list.m3u"
 
     with caplog.at_level(logging.DEBUG), pytest.raises(NetworkError) as excinfo:
@@ -243,7 +253,7 @@ def test_m3u_url_basic_auth_failure_does_not_leak_password(monkeypatch, caplog):
 
     assert _SECRET not in caplog.text
     assert _SECRET not in str(excinfo.value)
-    assert "alice:***@host" in str(excinfo.value)
+    assert "http://host/… (could not connect to the server)" in str(excinfo.value)
 
 
 def test_duplicate_url_validation_error_does_not_leak_password():
@@ -263,26 +273,21 @@ def test_duplicate_url_validation_error_does_not_leak_password():
 
 
 @pytest.mark.parametrize(
-    ("url", "expected_parts"),
+    ("url", "expected"),
     [
-        (f"http://h/p?username=a&password={_SECRET}&type=x", ["username=a", "type=x", "password=%2A%2A%2A"]),
-        (f"http://h/p?username=a&password={_SECRET}", ["username=a", "password=%2A%2A%2A"]),
-        ("http://h/p?username=a&password=Sec%20ret%21&x=1", ["x=1", "password=%2A%2A%2A"]),
-        (f"http://h/p?PASS={_SECRET}", ["PASS=%2A%2A%2A"]),
-        (f"http://h/p?pwd={_SECRET}", ["pwd=%2A%2A%2A"]),
-        (f"http://alice:{_SECRET}@host/list.m3u", ["alice:***@host/list.m3u"]),
-        (f"http://alice:{_SECRET}@host:8080/list.m3u", ["alice:***@host:8080/list.m3u"]),
+        (f"http://h/p?username=a&password={_SECRET}&type=x", "http://h/…"),
+        (f"http://h/live/alice/{_SECRET}/1.ts", "http://h/…"),
+        (f"https://h:8443/get/{_SECRET}", "https://h:8443/…"),
+        (f"http://alice:{_SECRET}@host:8080/list.m3u", "http://host:8080/…"),
+        (f"http://{_SECRET}@host", "http://host/…"),
+        (f"http://alice:{_SECRET}/x@host/list.m3u", "***"),
     ],
 )
-def test_redact_url_masks_secrets(url, expected_parts):
-    redacted = redact_url(url)
-    assert _SECRET not in redacted
-    assert "Sec%20ret" not in redacted
-    for part in expected_parts:
-        assert part in redacted
+def test_redact_url_keeps_only_scheme_and_host(url, expected):
+    assert redact_url(url) == expected
 
 
-@pytest.mark.parametrize("url", ["http://host/list.m3u", "http://host/p?username=a&type=m3u", "not a url", ""])
+@pytest.mark.parametrize("url", ["http://host", "http://host:8080/", "not a url", ""])
 def test_redact_url_passes_through_without_secrets(url):
     assert redact_url(url) == url
 
@@ -292,7 +297,12 @@ def test_redact_url_passes_through_without_secrets(url):
     [
         (f"bad url: http://h/p?username=a&password={_SECRET}&type=x", "password=***&type=x"),
         (f"bad url: http://h/p?username=a&password={_SECRET}", "password=***"),
-        ("with url /p?password=Sec%20ret'", "password=***'"),
+        ("with url /p?password=Sec%20ret'", "password=***"),
+        (f"/p?password=ab'{_SECRET} (Caused", "password=*** (Caused"),
+        (f"/p?token={_SECRET}&x=1", "token=***&x=1"),
+        (f"/p?access_token={_SECRET}", "access_token=***"),
+        (f"/p?api_key={_SECRET}&apikey={_SECRET}", "api_key=***&apikey=***"),
+        (f"/p?auth={_SECRET}&key={_SECRET}", "auth=***&key=***"),
         (f"/p?PWD={_SECRET}&x=1", "PWD=***&x=1"),
         (f"/p?Pass={_SECRET}", "Pass=***"),
         (f"refused http://alice:{_SECRET}@host/x", "http://alice:***@host/x"),
@@ -324,7 +334,7 @@ def test_m3u_url_with_bad_port_does_not_leak_password(monkeypatch, caplog):
     def _fail(url, timeout=20, stream=False, headers=None):
         raise requests.exceptions.ConnectionError(f"cannot connect to {url}")
 
-    monkeypatch.setattr("core.services.playlist_service.requests.get", _fail)
+    monkeypatch.setattr("core.bounded_download.requests.get", _fail)
     url = f"http://alice:{_SECRET}@host:80a/list.m3u"
 
     with caplog.at_level(logging.DEBUG), pytest.raises(NetworkError) as excinfo:
@@ -335,14 +345,13 @@ def test_m3u_url_with_bad_port_does_not_leak_password(monkeypatch, caplog):
 
 
 def test_passwd_key_is_redacted():
-    assert _SECRET not in redact_url(f"http://h/p?passwd={_SECRET}&x=1")
+    assert _SECRET not in redact_url(f"h/p?passwd={_SECRET}&x=1")
     assert "passwd=***&x=1" in redact_text(f"/p?passwd={_SECRET}&x=1")
 
 
 def test_redact_identity_masks_url_identities_only():
     masked = redact_identity(f"url::http://alice:{_SECRET}@host/l.m3u?password={_SECRET}")
-    assert masked.startswith("url::http://alice:***@host/l.m3u")
-    assert _SECRET not in masked
+    assert masked == "url::http://host/…"
     assert redact_identity("file::/home/user/list.m3u") == "file::/home/user/list.m3u"
 
 
@@ -391,7 +400,7 @@ def test_epg_unexpected_failure_log_redacts_exception_text(monkeypatch, caplog):
 
     service = EPGService(_LeakyRepo())  # type: ignore[arg-type]
     monkeypatch.setattr(
-        "core.services.epg_service.requests.get", lambda url, timeout=20, stream=False, headers=None: _Resp()
+        "core.bounded_download.requests.get", lambda url, timeout=20, stream=False, headers=None: _Resp()
     )
 
     with caplog.at_level(logging.DEBUG, logger="core.services.epg_service"), pytest.raises(RuntimeError):

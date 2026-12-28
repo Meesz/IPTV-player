@@ -1,16 +1,11 @@
 import logging
 import os
-import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import CancelledError
 from pathlib import Path
-from urllib.parse import urlparse
-
-import requests
-from requests.exceptions import HTTPError, RequestException, Timeout
 
 from core import limits
-from core.bounded_download import USER_AGENT, read_bounded, temporary_download
+from core.bounded_download import Download, download, is_http_url, temporary_download
 from core.errors import NetworkError, ParsingError, ValidationError
 from core.models import Channel, ChannelQuery, ParseWarning, Playlist, PlaylistReference, PlaylistSourceType
 from core.redaction import redact_identity, redact_text, redact_url
@@ -19,14 +14,6 @@ from infra.parsers.m3u_parser import M3UParser
 from infra.providers.xtream_client import XtreamClient
 
 logger = logging.getLogger(__name__)
-
-# Delay before retry n is BASE * FACTOR ** (n - 1): 0.5 s, then 1 s with three attempts.
-RETRY_BACKOFF_BASE_SECONDS = 0.5
-RETRY_BACKOFF_FACTOR = 2
-# Client errors that may clear up on their own: Request Timeout and Too Many Requests.
-_TRANSIENT_CLIENT_ERRORS = frozenset({408, 429})
-# Module-level hook so tests can avoid real delays.
-_sleep = time.sleep
 
 
 class PlaylistService:
@@ -268,6 +255,9 @@ class PlaylistService:
         except FileNotFoundError:
             logger.error("Playlist file not found: %s", path)
             raise
+        except ParsingError as exc:
+            logger.error("Playlist parsing failed for %s: %s", path, exc)
+            raise ParsingError(f"Failed to parse playlist {path}: {exc}") from exc
         except Exception as exc:  # pragma: no cover - parser wraps as ParsingError
             logger.error("Playlist parsing failed for %s: %s", path, exc)
             raise ParsingError(f"Failed to parse playlist: {path}") from exc
@@ -292,21 +282,21 @@ class PlaylistService:
         try:
             self._ensure_not_cancelled(cancel_callback)
             self._emit_progress(progress_callback, "Downloading playlist")
-            served_from: list[str] = []
-            content = self._download_with_retries(
-                url, max_retries=3, cancel_callback=cancel_callback, final_url=served_from
-            )
+            downloaded = self._download_with_retries(url, cancel_callback=cancel_callback)
             with temporary_download(".m3u8") as tmp_path:
-                tmp_path.write_bytes(content)
+                tmp_path.write_bytes(downloaded.content)
                 self._ensure_not_cancelled(cancel_callback)
                 self._emit_progress(progress_callback, "Parsing playlist")
-                playlist = M3UParser.parse(
-                    str(tmp_path),
-                    source_url=url,
-                    base_url=served_from[0] if served_from else url,
-                    source_name=reference.display_label(),
-                    cancel_callback=cancel_callback,
-                )
+                try:
+                    playlist = M3UParser.parse(
+                        str(tmp_path),
+                        source_url=url,
+                        base_url=downloaded.final_url,
+                        source_name=reference.display_label(),
+                        cancel_callback=cancel_callback,
+                    )
+                except ParsingError as exc:
+                    raise ParsingError(str(exc).replace(str(tmp_path), redact_url(url))) from exc
             playlist.source_path = reference.source_identity
             playlist.source_reference = reference
             playlist.name = reference.display_label()
@@ -314,15 +304,7 @@ class PlaylistService:
             if update_current:
                 self._current_playlist = playlist
             return playlist
-        except NetworkError:
-            raise
-        except Timeout as exc:
-            raise NetworkError(f"Timed out while downloading playlist: {redact_url(url)}") from exc
-        except RequestException as exc:
-            raise NetworkError(f"Failed to download playlist: {redact_url(url)}") from exc
-        except ParsingError:
-            raise
-        except CancelledError:
+        except (NetworkError, ValidationError, ParsingError, CancelledError):
             raise
         except Exception as exc:  # pragma: no cover - fallback
             logger.error("Unexpected playlist URL load failure (%s): %s", redact_url(url), redact_text(str(exc)))
@@ -397,59 +379,18 @@ class PlaylistService:
             self._current_playlist = playlist
         return playlist
 
-    @staticmethod
-    def _is_permanent_http_error(exc: HTTPError) -> bool:
-        """4xx responses (except 408/429) will not change on retry."""
-        status = getattr(exc.response, "status_code", None)
-        return isinstance(status, int) and 400 <= status < 500 and status not in _TRANSIENT_CLIENT_ERRORS
-
     def _download_with_retries(
         self,
         url: str,
-        max_retries: int = 3,
         cancel_callback: Callable[[], bool] | None = None,
-        final_url: list[str] | None = None,
-    ) -> bytes:
-        """Download ``url``; the address it was served from (after redirects) is appended to ``final_url``."""
-        if not self._is_valid_url(url):
-            raise ValidationError(f"Invalid playlist URL: {redact_url(url)}")
-
-        last_error: Exception | None = None
-        for attempt in range(1, max_retries + 1):
-            try:
-                response = requests.get(url, timeout=20, stream=True, headers={"User-Agent": USER_AGENT})
-                try:
-                    response.raise_for_status()
-                except BaseException:
-                    response.close()
-                    raise
-                if final_url is not None:
-                    final_url.append(getattr(response, "url", "") or url)
-                return read_bounded(
-                    response,
-                    max_bytes=limits.MAX_PLAYLIST_DOWNLOAD_BYTES,
-                    deadline_seconds=limits.PLAYLIST_DOWNLOAD_DEADLINE_SECONDS,
-                    description="Playlist download",
-                    cancel_callback=cancel_callback,
-                )
-            except NetworkError:
-                # Over-budget or too slow: retrying cannot help.
-                raise
-            except Timeout as exc:
-                logger.warning("Playlist download timeout (%s/%s): %s", attempt, max_retries, redact_url(url))
-                last_error = exc
-            except RequestException as exc:
-                logger.warning("Playlist download error (%s/%s): %s", attempt, max_retries, redact_text(str(exc)))
-                last_error = exc
-                if isinstance(exc, HTTPError) and self._is_permanent_http_error(exc):
-                    break
-            if attempt < max_retries:
-                self._ensure_not_cancelled(cancel_callback)
-                _sleep(RETRY_BACKOFF_BASE_SECONDS * RETRY_BACKOFF_FACTOR ** (attempt - 1))
-                self._ensure_not_cancelled(cancel_callback)
-        if isinstance(last_error, Timeout):
-            raise NetworkError(f"Timed out while downloading playlist: {redact_url(url)}") from last_error
-        raise NetworkError(f"Failed to download playlist: {redact_url(url)}") from last_error
+    ) -> Download:
+        return download(
+            url,
+            what="playlist",
+            max_bytes=limits.MAX_PLAYLIST_DOWNLOAD_BYTES,
+            deadline_seconds=limits.PLAYLIST_DOWNLOAD_DEADLINE_SECONDS,
+            cancel_callback=cancel_callback,
+        )
 
     def _normalize_references(self, playlists: Iterable[PlaylistReference]) -> list[PlaylistReference]:
         seen_keys: set[tuple[str, ...]] = set()
@@ -467,7 +408,7 @@ class PlaylistService:
             credentials = reference.normalized_xtream()
             if not credentials.server_url:
                 raise ValidationError("Xtream server URL is required")
-            if not self._is_valid_url(credentials.server_url):
+            if not is_http_url(credentials.server_url):
                 raise ValidationError("Xtream server URL must be a valid http or https URL")
             if not credentials.username:
                 raise ValidationError("Xtream username is required")
@@ -488,7 +429,7 @@ class PlaylistService:
 
         path = self._normalize_source(reference.path, reference.source_type == PlaylistSourceType.URL)
         if reference.source_type == PlaylistSourceType.URL:
-            if not self._is_valid_url(path):
+            if not is_http_url(path):
                 raise ValidationError(f"Invalid playlist URL: {redact_url(path)}")
         else:
             path_obj = Path(path)
@@ -532,11 +473,6 @@ class PlaylistService:
             path=normalized_path,
             source_type=PlaylistSourceType.URL if is_url else PlaylistSourceType.FILE,
         )
-
-    @staticmethod
-    def _is_valid_url(value: str) -> bool:
-        parsed = urlparse(value.strip())
-        return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
     @staticmethod
     def _emit_progress(callback: Callable[[str], None] | None, message: str) -> None:

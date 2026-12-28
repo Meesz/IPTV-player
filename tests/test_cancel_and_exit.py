@@ -79,10 +79,7 @@ def test_read_bounded_stops_between_chunks_and_closes_the_response():
 
 def test_url_loads_stop_mid_download(monkeypatch, tmp_path):
     body = b"#EXTM3U\n" + b"x" * 100
-    for module in ("playlist_service", "epg_service"):
-        monkeypatch.setattr(
-            f"core.services.{module}.requests.get", lambda url, **_kwargs: FakeResponse(body, chunk_size=10)
-        )
+    monkeypatch.setattr("core.bounded_download.requests.get", lambda url, **_kwargs: FakeResponse(body, chunk_size=10))
     playlists = PlaylistService(PlaylistRepository(SQLiteConnection(db_path=tmp_path / "p.sqlite")))
     guides = EPGService(EPGRepository(SQLiteConnection(db_path=tmp_path / "e.sqlite")))
 

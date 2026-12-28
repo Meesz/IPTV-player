@@ -11,8 +11,8 @@ from _http import FakeResponse
 
 from core import limits
 from core.bounded_download import USER_AGENT, read_bounded
-from core.errors import DownloadLimitError, NetworkError, ParsingError
-from core.models import XtreamCredentials
+from core.errors import DownloadLimitError, NetworkError, ParsingError, ValidationError
+from core.models import PlaylistReference, PlaylistSourceType, XtreamCredentials
 from core.services.epg_service import EPGService
 from core.services.playlist_service import PlaylistService
 from infra.db.epg_repository import EPGRepository
@@ -58,7 +58,7 @@ def _install_playlist_get(monkeypatch, response):
         calls.append(url)
         return response
 
-    monkeypatch.setattr("core.services.playlist_service.requests.get", fake_get)
+    monkeypatch.setattr("core.bounded_download.requests.get", fake_get)
     return calls
 
 
@@ -162,7 +162,7 @@ def _install_sequence(monkeypatch, responses):
         calls.append(url)
         return queue.pop(0)
 
-    monkeypatch.setattr("core.services.playlist_service.requests.get", fake_get)
+    monkeypatch.setattr("core.bounded_download.requests.get", fake_get)
     return calls
 
 
@@ -170,9 +170,9 @@ def test_playlist_404_is_not_retried(monkeypatch):
     response = _StatusResponse(404)
     calls = _install_sequence(monkeypatch, [response])
     delays: list[float] = []
-    monkeypatch.setattr("core.services.playlist_service._sleep", delays.append)
+    monkeypatch.setattr("core.bounded_download._sleep", delays.append)
 
-    with pytest.raises(NetworkError, match="Failed to download playlist"):
+    with pytest.raises(NetworkError, match=r"Failed to download playlist: .*\(HTTP 404 Not Found\)"):
         _playlist_service()._download_with_retries(PLAYLIST_URL)
 
     assert len(calls) == 1
@@ -184,7 +184,7 @@ def test_playlist_404_is_not_retried(monkeypatch):
 def test_playlist_transient_http_status_is_retried(monkeypatch, status):
     calls = _install_sequence(monkeypatch, [_StatusResponse(status), _stream_response(M3U_BODY)])
 
-    assert _playlist_service()._download_with_retries(PLAYLIST_URL) == M3U_BODY
+    assert _playlist_service()._download_with_retries(PLAYLIST_URL).content == M3U_BODY
     assert len(calls) == 2
 
 
@@ -193,18 +193,16 @@ def test_playlist_http_error_without_response_is_retried(monkeypatch):
 
     calls = _install_sequence(monkeypatch, [no_response, _stream_response(M3U_BODY)])
 
-    assert _playlist_service()._download_with_retries(PLAYLIST_URL) == M3U_BODY
+    assert _playlist_service()._download_with_retries(PLAYLIST_URL).content == M3U_BODY
     assert len(calls) == 2
 
 
 def test_playlist_cancel_during_backoff_stops_retries_without_error_log(monkeypatch, caplog):
     from concurrent.futures import CancelledError
 
-    from core.models import PlaylistReference
-
     calls = _install_sequence(monkeypatch, [_StatusResponse(503)] * 3)
     cancelled = {"flag": False}
-    monkeypatch.setattr("core.services.playlist_service._sleep", lambda _s: cancelled.update(flag=True))
+    monkeypatch.setattr("core.bounded_download._sleep", lambda _s: cancelled.update(flag=True))
 
     with caplog.at_level(logging.DEBUG), pytest.raises(CancelledError):
         _playlist_service()._load_from_url(
@@ -218,7 +216,7 @@ def test_playlist_cancel_during_backoff_stops_retries_without_error_log(monkeypa
 def test_playlist_retry_backoff_is_exponential_and_skips_final_attempt(monkeypatch):
     calls = _install_sequence(monkeypatch, [_StatusResponse(503)] * 3)
     delays: list[float] = []
-    monkeypatch.setattr("core.services.playlist_service._sleep", delays.append)
+    monkeypatch.setattr("core.bounded_download._sleep", delays.append)
 
     with pytest.raises(NetworkError):
         _playlist_service()._download_with_retries(PLAYLIST_URL)
@@ -232,7 +230,7 @@ def test_playlist_retry_does_not_sleep_after_cancellation(monkeypatch):
 
     calls = _install_sequence(monkeypatch, [_StatusResponse(503)] * 3)
     delays: list[float] = []
-    monkeypatch.setattr("core.services.playlist_service._sleep", delays.append)
+    monkeypatch.setattr("core.bounded_download._sleep", delays.append)
 
     with pytest.raises(CancelledError):
         _playlist_service()._download_with_retries(PLAYLIST_URL, cancel_callback=lambda: True)
@@ -244,7 +242,7 @@ def test_playlist_retry_does_not_sleep_after_cancellation(monkeypatch):
 def test_epg_url_over_budget_raises_network_error_and_removes_temp_file(monkeypatch, tmp_path, temp_dir, caplog):
     monkeypatch.setattr(limits, "MAX_EPG_DOWNLOAD_BYTES", 20)
     response = _stream_response(EPG_XML)
-    monkeypatch.setattr("core.services.epg_service.requests.get", lambda url, **kwargs: response)
+    monkeypatch.setattr("core.bounded_download.requests.get", lambda url, **kwargs: response)
 
     with caplog.at_level(logging.DEBUG), pytest.raises(DownloadLimitError, match="too large"):
         _epg_service(tmp_path).load_epg_from_url(EPG_URL)
@@ -256,7 +254,7 @@ def test_epg_url_over_budget_raises_network_error_and_removes_temp_file(monkeypa
 
 def test_epg_url_within_budget_loads(monkeypatch, tmp_path, temp_dir):
     response = _stream_response(EPG_XML)
-    monkeypatch.setattr("core.services.epg_service.requests.get", lambda url, **kwargs: response)
+    monkeypatch.setattr("core.bounded_download.requests.get", lambda url, **kwargs: response)
     service = _epg_service(tmp_path)
 
     service.load_epg_from_url(EPG_URL)
@@ -273,10 +271,100 @@ def test_epg_url_download_sends_app_user_agent(monkeypatch, tmp_path, temp_dir):
         seen_headers.append(kwargs.get("headers"))
         return _stream_response(EPG_XML)
 
-    monkeypatch.setattr("core.services.epg_service.requests.get", fake_get)
+    monkeypatch.setattr("core.bounded_download.requests.get", fake_get)
     _epg_service(tmp_path).load_epg_from_url(EPG_URL)
 
     assert seen_headers == [{"User-Agent": USER_AGENT}]
+
+
+def test_guide_download_is_retried_and_names_the_status(monkeypatch, tmp_path, temp_dir):
+    calls = _install_sequence(monkeypatch, [_StatusResponse(503)] * 3)
+
+    with pytest.raises(NetworkError, match=r"Failed to download guide: https://example\.com/… \(HTTP 503 ") as excinfo:
+        _epg_service(tmp_path).load_epg_from_url(EPG_URL)
+
+    assert len(calls) == 3
+    assert excinfo.value.__suppress_context__
+    assert list(temp_dir.iterdir()) == []
+
+
+def test_guide_retry_replaces_the_partial_body(monkeypatch, tmp_path, temp_dir):
+    class _Broken(FakeResponse):
+        def iter_content(self, chunk_size: int = 1):
+            yield b"<tv><half"
+            raise requests.exceptions.ChunkedEncodingError("connection broken")
+
+    _install_sequence(monkeypatch, [_Broken(b""), _stream_response(EPG_XML)])
+    service = _epg_service(tmp_path)
+
+    service.load_epg_from_url(EPG_URL)
+
+    assert service.loaded_channels == ["c"]
+    assert service.last_warnings == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"<!DOCTYPE html><html><body>Account expired<br></body></html>", b"\n <html>Expired</html>"],
+)
+def test_guide_url_returning_a_web_page_says_so(monkeypatch, tmp_path, temp_dir, body):
+    _install_sequence(monkeypatch, [_stream_response(body)])
+
+    with pytest.raises(ParsingError, match="web page, not an XMLTV guide") as excinfo:
+        _epg_service(tmp_path).load_epg_from_url(EPG_URL)
+
+    assert str(temp_dir) not in str(excinfo.value)
+    assert "https://example.com/…" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("url", ["example.com/epg.xml", "http://[bad"])
+def test_unusable_addresses_raise_validation_error(tmp_path, url):
+    with pytest.raises(ValidationError, match="Invalid guide URL"):
+        _epg_service(tmp_path).load_epg_from_url(url)
+    with pytest.raises(ValidationError, match="Invalid playlist URL"):
+        _playlist_service().load_playlist(PlaylistReference(name="x", path=url, source_type=PlaylistSourceType.URL))
+
+
+def test_unparseable_xtream_server_raises_validation_error_and_summary_hides_userinfo():
+    broken = XtreamCredentials("http://[bad", "alice", "secret")
+    with pytest.raises(ValidationError, match="server URL"):
+        _playlist_service().load_playlist(
+            PlaylistReference(name="x", source_type=PlaylistSourceType.XTREAM, xtream=broken)
+        )
+    assert "[bad" not in broken.redacted_summary()
+
+    for server in ("http://bob:hunter2@host:8080", "bob:hunter2@host:8080"):
+        summary = XtreamCredentials(server, "alice", "secret").redacted_summary()
+        assert summary == "host:8080 / alice / ts"
+
+
+def test_download_result_reports_the_final_url(monkeypatch):
+    response = _stream_response(M3U_BODY)
+    response.url = "https://cdn.example/list.m3u"  # type: ignore[attr-defined]
+    _install_sequence(monkeypatch, [_StatusResponse(503), response])
+
+    assert _playlist_service()._download_with_retries(PLAYLIST_URL).final_url == "https://cdn.example/list.m3u"
+
+
+def test_local_playlist_and_guide_errors_keep_their_reason(tmp_path):
+    playlist = tmp_path / "empty.m3u"
+    playlist.write_text("#EXTM3U\n")
+    guide = tmp_path / "guide.xml"
+    guide.write_text("<tv/>")
+
+    with pytest.raises(ParsingError, match="Playlist contains no channels"):
+        _playlist_service().load_playlist(str(playlist))
+    with pytest.raises(ParsingError, match="No programs found"):
+        _epg_service(tmp_path).load_epg_from_path(str(guide))
+
+
+def test_downloaded_playlist_error_never_names_the_temp_file(monkeypatch, temp_dir):
+    _install_sequence(monkeypatch, [_stream_response(b"<html>expired</html>")])
+
+    with pytest.raises(ParsingError) as excinfo:
+        _playlist_service().load_playlist(PLAYLIST_URL, is_url=True)
+
+    assert str(temp_dir) not in str(excinfo.value)
 
 
 def test_xtream_response_over_budget_raises_network_error(monkeypatch):

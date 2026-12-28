@@ -4,6 +4,8 @@ import logging
 import os
 import re
 import xml.etree.ElementTree as ET
+import zlib
+from bisect import bisect_right
 from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
 from datetime import UTC, datetime, timedelta, timezone
@@ -11,7 +13,7 @@ from typing import Any
 from xml.parsers import expat
 
 from core import limits
-from core.models import EPGChannel, ParseWarning, Program
+from core.models import EPGChannel, ParseWarning, Program, normalize_guide_id
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +22,39 @@ logger = logging.getLogger(__name__)
 # two together are why the EPG parser does not need defusedxml, so refuse older expat.
 _MIN_EXPAT_VERSION = (2, 4, 1)
 _CANCEL_CHECK_PROGRAMMES = 2000
+# Length of a programme without a stop time that has no later programme to end at.
+_DEFAULT_DURATION = timedelta(hours=1)
+_LEADING_BYTES = b"\xef\xbb\xbf \t\r\n"
+_HTML_STARTS = (b"<!doctype html", b"<html")
+_WEB_PAGE_MESSAGE = (
+    "This is a web page, not an XMLTV guide. Check the guide address and that the account is still active."
+)
+
+
+class _DamagedGuide(ValueError):
+    """The XML or compressed stream broke off; programmes read before that point are good."""
+
+
+class _XmlStream:
+    """Skips whitespace and BOMs ahead of the XML declaration and rejects HTML pages."""
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._started = False
+
+    def read(self, size: int = -1) -> bytes:
+        if self._started:
+            return self._stream.read(size)
+        self._started = True
+        head = b""
+        while len(head) < len(_HTML_STARTS[0]):
+            data = self._stream.read(size)
+            if not data:
+                break
+            head = (head + data).lstrip(_LEADING_BYTES)
+        if head[:32].lower().startswith(_HTML_STARTS):
+            raise ValueError(_WEB_PAGE_MESSAGE)
+        return head
 
 
 class _LimitedReader:
@@ -132,57 +167,102 @@ class EPGParser:
         cancel_callback: Callable[[], bool] | None,
     ) -> tuple[dict[str, EPGChannel], list[ParseWarning]]:
         epg_data: dict[str, EPGChannel] = {}
-        warnings: list[ParseWarning] = []
         seen: dict[tuple[str, int], int] = {}
         duplicates = 0
-        for index, program in enumerate(EPGParser._iter_programmes(file_path)):
-            if cancel_callback is not None and index % _CANCEL_CHECK_PROGRAMMES == 0 and cancel_callback():
-                raise CancelledError("EPG parsing cancelled")
-            channel_id = program.get("channel")
-            if not channel_id:
-                continue
+        without_channel = 0
+        invalid_dates = 0
+        first_invalid = ("", "")
+        without_stop: dict[str, list[Program]] = {}
+        damage: _DamagedGuide | None = None
+        try:
+            for index, program in enumerate(EPGParser._iter_programmes(file_path)):
+                if cancel_callback is not None and index % _CANCEL_CHECK_PROGRAMMES == 0 and cancel_callback():
+                    raise CancelledError("EPG parsing cancelled")
+                channel_id = normalize_guide_id(program.get("channel", ""))
+                if not channel_id:
+                    without_channel += 1
+                    continue
 
-            try:
-                start_time = EPGParser.parse_date(program.get("start", ""))
-                end_time = EPGParser.parse_date(program.get("stop", ""))
-            except ValueError as exc:
-                logger.warning("Skipping program due to invalid date (%s): %s", channel_id, exc)
-                warnings.append(
-                    ParseWarning(
-                        code="invalid_program_date",
-                        message=f"Skipped programme with invalid date for channel '{channel_id}'",
-                        context=str(exc),
-                    )
+                try:
+                    start_time = EPGParser.parse_date(program.get("start", ""))
+                    stop = program.get("stop", "").strip()
+                    end_time = EPGParser.parse_date(stop) if stop else start_time + _DEFAULT_DURATION
+                except (ValueError, OverflowError) as exc:
+                    if not invalid_dates:
+                        first_invalid = (channel_id, str(exc))
+                    invalid_dates += 1
+                    continue
+
+                program_model = Program(
+                    title=EPGParser._child_text(program, "title") or "No Title",
+                    start_time=start_time,
+                    end_time=end_time,
+                    description=EPGParser._child_text(program, "desc"),
+                    category=EPGParser._child_text(program, "category"),
                 )
-                continue
+                if not stop:
+                    without_stop.setdefault(channel_id, []).append(program_model)
 
-            title = EPGParser._child_text(program, "title") or "No Title"
-            description = EPGParser._child_text(program, "desc")
-            category = EPGParser._child_text(program, "category")
-
-            program_model = Program(
-                title=title.strip(),
-                start_time=start_time,
-                end_time=end_time,
-                description=(description or "").strip(),
-                category=category.strip(),
-            )
-
-            channel = epg_data.setdefault(channel_id, EPGChannel(channel_id=channel_id))
-            # Same key granularity as the DB (channel, whole-second UTC start):
-            # a later duplicate replaces the earlier one in place.
-            key = (channel_id, int(start_time.timestamp()))
-            existing_index = seen.get(key)
-            if existing_index is None:
-                seen[key] = len(channel.programs)
-                channel.programs.append(program_model)
-            else:
-                channel.programs[existing_index] = program_model
-                duplicates += 1
+                channel = epg_data.setdefault(channel_id, EPGChannel(channel_id=channel_id))
+                # Same key granularity as the DB (channel, whole-second UTC start):
+                # a later duplicate replaces the earlier one in place.
+                key = (channel_id, int(start_time.timestamp()))
+                existing_index = seen.get(key)
+                if existing_index is None:
+                    seen[key] = len(channel.programs)
+                    channel.programs.append(program_model)
+                else:
+                    channel.programs[existing_index] = program_model
+                    duplicates += 1
+        except _DamagedGuide as exc:
+            if not epg_data:
+                raise
+            damage = exc
 
         if not epg_data:
             raise ValueError("No programs found in EPG file")
 
+        EPGParser._infer_stops(epg_data, without_stop)
+        total = sum(len(channel.programs) for channel in epg_data.values())
+        if without_channel:
+            logger.warning("Skipped %s programme(s) without a channel", without_channel)
+        if without_stop:
+            logger.info("Inferred the end of %s programme(s) without a stop time", sum(map(len, without_stop.values())))
+        warnings = EPGParser._summarize(total, damage, invalid_dates, first_invalid, duplicates)
+        logger.info("EPG loaded: %s channels, %s programs", len(epg_data), total)
+        return epg_data, warnings
+
+    @staticmethod
+    def _summarize(
+        total: int,
+        damage: _DamagedGuide | None,
+        invalid_dates: int,
+        first_invalid: tuple[str, str],
+        duplicates: int,
+    ) -> list[ParseWarning]:
+        """One stored warning (and at most one log line) per kind of problem."""
+        warnings: list[ParseWarning] = []
+        if damage is not None:
+            logger.warning("EPG is damaged after %s programmes: %s", total, damage)
+            warnings.append(
+                ParseWarning(
+                    code="damaged_guide",
+                    message=f"The guide is damaged after {total} programmes; the rest was skipped",
+                    context=str(damage),
+                )
+            )
+        if invalid_dates:
+            channel_id, reason = first_invalid
+            logger.warning(
+                "Skipped %s programme(s) with an invalid date (first: %s: %s)", invalid_dates, channel_id, reason
+            )
+            warnings.append(
+                ParseWarning(
+                    code="invalid_program_date",
+                    message=f"Skipped {invalid_dates} programme(s) with an invalid date",
+                    context=f"first on channel '{channel_id}': {reason}",
+                )
+            )
         if duplicates:
             warnings.append(
                 ParseWarning(
@@ -191,11 +271,17 @@ class EPGParser:
                     context=f"{duplicates} duplicate(s)",
                 )
             )
+        return warnings
 
-        logger.info(
-            "EPG loaded: %s channels, %s programs", len(epg_data), sum(len(v.programs) for v in epg_data.values())
-        )
-        return epg_data, warnings
+    @staticmethod
+    def _infer_stops(epg_data: dict[str, EPGChannel], without_stop: dict[str, list[Program]]) -> None:
+        """End each programme lacking a stop time where the channel's next one starts."""
+        for channel_id, programs in without_stop.items():
+            starts = sorted(program.start_time for program in epg_data[channel_id].programs)
+            for program in programs:
+                following = bisect_right(starts, program.start_time)
+                if following < len(starts):
+                    program.end_time = starts[following]
 
     @staticmethod
     def _iter_programmes(file_path: str) -> Iterator[ET.Element]:
@@ -214,16 +300,20 @@ class EPGParser:
             )
         with open(file_path, "rb") as stream:
             signature = stream.read(2)
+            stream.seek(0)
 
-        try:
-            if signature == b"\x1f\x8b":
-                with gzip.open(file_path, "rb") as gz_stream:
-                    yield from EPGParser._iter_events(_LimitedReader(gz_stream, limits.MAX_EPG_DECOMPRESSED_BYTES))
-            else:
-                yield from EPGParser._iter_events(file_path)
-        except ET.ParseError as exc:
-            line, column = exc.position
-            raise ValueError(f"Malformed XML in EPG file (line {line}, column {column}): {exc}") from exc
+            try:
+                if signature == b"\x1f\x8b":
+                    with gzip.GzipFile(fileobj=stream) as gz_stream:
+                        limited = _LimitedReader(gz_stream, limits.MAX_EPG_DECOMPRESSED_BYTES)
+                        yield from EPGParser._iter_events(_XmlStream(limited))
+                else:
+                    yield from EPGParser._iter_events(_XmlStream(stream))
+            except ET.ParseError as exc:
+                line, column = exc.position
+                raise _DamagedGuide(f"Malformed XML in EPG file (line {line}, column {column}): {exc}") from exc
+            except (EOFError, gzip.BadGzipFile, zlib.error) as exc:
+                raise _DamagedGuide(f"The compressed guide is damaged or incomplete: {exc}") from exc
 
     @staticmethod
     def _iter_events(source: Any) -> Iterator[ET.Element]:
@@ -234,6 +324,8 @@ class EPGParser:
                 if root is None:
                     # The first start event is the document root.
                     root = elem
+                    if EPGParser._local_name(elem.tag).lower() == "html":
+                        raise ValueError(_WEB_PAGE_MESSAGE)
                     if EPGParser._local_name(elem.tag) != "tv":
                         raise ValueError("Invalid XMLTV format: missing root 'tv'")
                 continue
@@ -256,7 +348,10 @@ class EPGParser:
 
     @staticmethod
     def _child_text(node: ET.Element, child_name: str) -> str:
+        """The first non-empty text among the children with this name."""
         for child in node:
             if EPGParser._local_name(child.tag) == child_name:
-                return (child.text or "").strip()
+                text = (child.text or "").strip()
+                if text:
+                    return text
         return ""

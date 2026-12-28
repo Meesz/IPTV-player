@@ -20,8 +20,8 @@ def isolated_home(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def no_retry_backoff_sleep(monkeypatch):
-    """Playlist download retries back off; never actually wait in tests."""
-    monkeypatch.setattr("core.services.playlist_service._sleep", lambda _seconds: None)
+    """Download retries back off; never actually wait in tests."""
+    monkeypatch.setattr("core.bounded_download._sleep", lambda _seconds: None)
 
 
 @pytest.fixture(autouse=True)

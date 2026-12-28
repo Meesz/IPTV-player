@@ -881,7 +881,7 @@ def test_xtream_client_logs_are_redacted(monkeypatch, caplog):
 
     text = caplog.text
     assert "secret" not in text
-    assert "password=%2A%2A%2A" in text or "password=***" in text
+    assert "https://provider.example/…" in text
     assert "provider.example / alice / ts" in text
 
 

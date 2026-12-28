@@ -6,6 +6,8 @@ from enum import Enum
 from typing import Any
 from urllib.parse import urlencode, urlparse, urlunparse
 
+from core.errors import ValidationError
+
 # A server address typed without a scheme: host or [IPv6], optional port, then nothing, a path or a query.
 _BARE_HOST_RE = re.compile(r"(\[[0-9a-fA-F:.%]+\]|[^\s/:?#\[\]]+)(:\d+)?([/?#]|$)")
 
@@ -34,7 +36,12 @@ class XtreamCredentials:
         # urlparse reads "host:8080" as scheme "host", so add the scheme before parsing.
         if "://" not in raw and _BARE_HOST_RE.match(raw):
             raw = f"http://{raw}"
-        parsed = urlparse(raw)
+        try:
+            parsed = urlparse(raw)
+        except ValueError:
+            raise ValidationError(
+                "The Xtream server URL could not be read. Check it, for example http://example.com:8080."
+            ) from None
         scheme = parsed.scheme.lower()
         netloc = parsed.netloc.lower()
         path = parsed.path.rstrip("/")
@@ -59,8 +66,11 @@ class XtreamCredentials:
         return f"{creds.server_url}/xmltv.php?{query}"
 
     def redacted_summary(self) -> str:
-        parsed = urlparse(self.normalize_server_url(self.server_url))
-        host = parsed.netloc or self.server_url.strip()
+        try:
+            host = urlparse(self.normalize_server_url(self.server_url)).netloc or self.server_url.strip()
+        except ValidationError:
+            host = "(invalid server address)"
+        host = host.rpartition("@")[2]  # never show a password typed into the address
         return f"{host} / {self.username.strip()} / {self.output.strip().lower() or 'ts'}"
 
 
@@ -284,6 +294,11 @@ class Program:
     category: str = ""
 
 
+def normalize_guide_id(value: str) -> str:
+    """The form guide channel IDs are stored and looked up in."""
+    return value.strip().casefold()
+
+
 @dataclass
 class EPGChannel:
     """Holds EPG data for a specific channel."""
@@ -296,10 +311,9 @@ class EPGChannel:
             current_time = datetime.now(UTC)
         elif current_time.tzinfo is None:
             current_time = current_time.replace(tzinfo=UTC)
-        for program in self.programs:
-            if program.start_time <= current_time < program.end_time:
-                return program
-        return None
+        # Overlaps (e.g. an all-day placeholder): the latest start wins, as in the cache query.
+        airing = (p for p in self.programs if p.start_time <= current_time < p.end_time)
+        return max(airing, key=lambda p: p.start_time, default=None)
 
     def get_upcoming_programs(self, current_time: datetime | None = None, limit: int = 5) -> list[Program]:
         if current_time is None:
