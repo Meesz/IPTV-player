@@ -78,7 +78,9 @@ class EPGService:
         *,
         progress_callback: Callable[[str], None] | None = None,
         cancel_callback: Callable[[], bool] | None = None,
+        source_identity: str | None = None,
     ) -> None:
+        """``source_identity`` is set for a guide that source offers, unset for one the user typed."""
         try:
             self._ensure_not_cancelled(cancel_callback)
             self._emit_progress(progress_callback, "Downloading EPG")
@@ -91,6 +93,7 @@ class EPGService:
                     deadline_seconds=limits.EPG_DOWNLOAD_DEADLINE_SECONDS,
                     path=tmp_path,
                     cancel_callback=cancel_callback,
+                    source_identity=source_identity,
                 )
                 self._load(
                     str(tmp_path),

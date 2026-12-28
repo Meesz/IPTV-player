@@ -116,7 +116,8 @@ None are required for normal use; see `.env.example` for a template.
 - Xtream passwords are stored in the local SQLite database so sources can be reloaded, and the database is not encrypted. On POSIX systems `~/.simple_iptv` is restricted to mode 0700 and `database.db` to 0600 (Windows permissions are not changed). Logs mask `password`-style query values and URL userinfo passwords, but Xtream stream URLs carry the password in the path, so channel URLs must not be logged.
 - Remote downloads are bounded: very large playlists, Xtream responses, or EPG files (including oversized decompressed gzip EPGs) are rejected with an error, and downloads exceeding a time budget are aborted on a best-effort basis.
 - No account system, remote sync, or multi-device state.
-- Channel logos are fetched directly by the channel list (10 s transfer timeout, up to 500 images cached in memory, nothing cached on disk). Unlike playlist and EPG downloads, logo responses have no size limit.
+- Channel logos are fetched only for the rows on screen (10 s transfer timeout, 2 MB per logo, images over about 9 megapixels are skipped, up to 500 cached in memory, nothing cached on disk). Failed logos are retried after a minute (ten minutes for missing ones).
+- When a playlist or Xtream source comes from a public server, the logo and guide addresses it offers are not loaded from your own computer or local network, except from the source's own host, and only local playlist files may name logo files on your disk (never network shares). Local playlist files, sources on your network and guide addresses you type yourself are not restricted.
 - Playlist and EPG downloads use blocking HTTP calls in worker tasks; cancelling ignores stale results but cannot always abort an in-flight request immediately.
 - Packaging and release distribution are not defined.
 

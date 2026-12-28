@@ -7,6 +7,7 @@ from PyQt6.QtCore import (
     QModelIndex,
     QObject,
     QPoint,
+    QPointF,
     QRect,
     QRectF,
     QSize,
@@ -21,6 +22,8 @@ from PyQt6.QtWidgets import QAbstractItemView, QListView, QStyle, QStyledItemDel
 from core.models import Channel, Program
 from ui.styles.themes import Themes
 from ui.utils.time_format import format_display_time
+
+_LOGO_SETTLE_MS = 120
 
 
 class ChannelListModel(QStringListModel):
@@ -89,7 +92,7 @@ class ChannelListModel(QStringListModel):
         if role == self.LogoSourceRole:
             return channel.logo
         if role == self.LogoPixmapRole:
-            return self._logo_provider.request_logo(channel.logo, channel.name)
+            return self._logo_provider.pixmap(channel.logo, channel.name)
         return None
 
     def set_channels(
@@ -379,17 +382,16 @@ class ChannelRowDelegate(QStyledItemDelegate):
             painter.restore()
 
     def _paint_logo(self, painter: QPainter, logo_rect: QRect, pixmap: QPixmap | None) -> None:
-        logo_bg = QPainterPath()
-        logo_bg.addRoundedRect(QRectF(logo_rect), 8, 8)
-        painter.fillPath(logo_bg, self._color("raised"))
+        tile = QPainterPath()
+        tile.addRoundedRect(QRectF(logo_rect), 8, 8)
+        painter.fillPath(tile, self._color("logo_tile"))
         if pixmap is None or pixmap.isNull():
             return
-        side = min(pixmap.width(), pixmap.height())
-        source = QRect((pixmap.width() - side) // 2, (pixmap.height() - side) // 2, side, side)
-        painter.save()
-        painter.setClipPath(logo_bg)
-        painter.drawPixmap(logo_rect, pixmap, source)
-        painter.restore()
+        # Centred at its own size: logos are fitted into the tile, never cropped.
+        size = pixmap.deviceIndependentSize()
+        left = logo_rect.x() + (logo_rect.width() - size.width()) / 2
+        top = logo_rect.y() + (logo_rect.height() - size.height()) / 2
+        painter.drawPixmap(QPointF(left, top), pixmap)
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
         # Width is intentionally small and independent of option.rect: the view stretches rows
@@ -463,6 +465,15 @@ class ChannelListView(QListView):
         self._visible_channels_timer.setSingleShot(True)
         self._visible_channels_timer.timeout.connect(self.visible_channels_changed.emit)
 
+        # Logos are asked for only once the rows on screen have stopped changing.
+        self._logo_provider = logo_provider
+        self._logo_timer = QTimer(self)
+        self._logo_timer.setSingleShot(True)
+        self._logo_timer.setInterval(_LOGO_SETTLE_MS)
+        self._logo_timer.timeout.connect(self._request_visible_logos)
+        for rows_changed in (self._model.rowsInserted, self._model.rowsRemoved, self._model.rowsMoved):
+            rows_changed.connect(self._schedule_logos)
+
         logo_provider.logo_loaded.connect(self._on_logo_loaded)
         self.clicked.connect(self._emit_channel_clicked)
         self.doubleClicked.connect(self._emit_channel_activated)
@@ -486,6 +497,8 @@ class ChannelListView(QListView):
         # QAbstractItemView::dataChanged does for the visible rows in range. An empty role
         # list means "everything", so it keeps the full QListView handling.
         role_list = list(roles)
+        if ChannelListModel.LogoSourceRole in role_list:  # rows replaced in place
+            self._schedule_logos()
         if role_list and _DATA_ONLY_ROLES.issuperset(role_list):
             QAbstractItemView.dataChanged(self, top_left, bottom_right, role_list)
             return
@@ -625,6 +638,9 @@ class ChannelListView(QListView):
             QEvent.Type.Resize,
         }:
             self._schedule_visible_channels_changed()
+        elif watched is self and event.type() == QEvent.Type.Hide:
+            self._logo_timer.stop()
+            self._request_visible_logos()  # nothing is on screen any more
         return super().eventFilter(watched, event)
 
     def _emit_channel_clicked(self, index: QModelIndex) -> None:
@@ -642,3 +658,12 @@ class ChannelListView(QListView):
 
     def _schedule_visible_channels_changed(self) -> None:
         self._visible_channels_timer.start(50)
+        self._schedule_logos()
+
+    def _schedule_logos(self) -> None:
+        self._logo_timer.start()
+
+    def _request_visible_logos(self) -> None:
+        channels = self.visible_channels() if self.isVisible() else []
+        logos = [(channel.logo, channel.playlist_path) for channel in channels]
+        self._logo_provider.set_wanted(self, logos, self.devicePixelRatioF())

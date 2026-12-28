@@ -21,6 +21,7 @@ from requests.exceptions import ConnectionError as RequestConnectionError
 from requests.exceptions import HTTPError, RequestException, SSLError, Timeout, TooManyRedirects
 from urllib3.exceptions import ReadTimeoutError
 
+from core.address_rule import GuardedAdapter
 from core.errors import DownloadLimitError, NetworkError, ValidationError
 from core.limits import DOWNLOAD_CHUNK_BYTES
 from core.redaction import redact_url
@@ -91,8 +92,12 @@ def download(
     deadline_seconds: float,
     path: Path | None = None,
     cancel_callback: Callable[[], bool] | None = None,
+    source_identity: str | None = None,
 ) -> Download:
     """Download ``url`` into memory, or into ``path``, retrying failures that may clear up.
+
+    ``source_identity`` marks an address offered by that source rather than typed by the
+    user; it and every redirect are then held to ``core.address_rule``.
 
     ``what`` names the thing for messages ("playlist", "guide"). Raises
     ``ValidationError`` for an unusable address, ``NetworkError`` when the download
@@ -109,7 +114,7 @@ def download(
     timed_out = False
     for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
         try:
-            response = requests.get(url, timeout=20, stream=True, headers={"User-Agent": USER_AGENT})
+            response = _get(url, source_identity)
             try:
                 response.raise_for_status()
             except BaseException:
@@ -168,6 +173,18 @@ def download(
         else "Check the address and try again."
     )
     raise NetworkError(f"Failed to download {what}: {source} ({reason}). {advice}") from None
+
+
+def _get(url: str, source_identity: str | None) -> requests.Response:
+    headers = {"User-Agent": USER_AGENT}
+    if source_identity is None:
+        return requests.get(url, timeout=20, stream=True, headers=headers)
+    # Closing the session early leaves the streamed connection readable, as in requests.get.
+    with requests.Session() as session:
+        adapter = GuardedAdapter(source_identity)
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        return session.get(url, timeout=20, stream=True, headers=headers)
 
 
 def is_timeout(exc: BaseException) -> bool:

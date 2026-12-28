@@ -45,6 +45,8 @@ class Themes:
         "error": "#F06A6F",
         "success": "#4CC38A",
         "overlay": "#E00A0C0E",
+        # Mid grey in both themes: black and white transparent logos each reach 4.5:1 on it.
+        "logo_tile": "#767676",
     }
 
     _LIGHT: ClassVar[dict[str, str]] = {
@@ -67,6 +69,7 @@ class Themes:
         "error": "#C2343C",
         "success": "#1D7A4E",
         "overlay": "#E6F3F4F6",
+        "logo_tile": "#767676",
     }
 
     @classmethod

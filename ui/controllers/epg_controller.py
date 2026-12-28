@@ -43,6 +43,7 @@ class EPGController(QObject):
             url,
             is_url=True,
             xtream_identity=source_identity,
+            source_identity=source_identity,
         )
 
     @property
@@ -90,7 +91,7 @@ class EPGController(QObject):
         if emit_signal:
             self.loading_cancelled.emit()
 
-    def _start_load(self, loader, source: str, *, is_url: bool, xtream_identity: str = "") -> bool:
+    def _start_load(self, loader, source: str, *, is_url: bool, xtream_identity: str = "", **loader_kwargs) -> bool:
         self.cancel_loading(emit_signal=True)
         self._task_sequence += 1
         task_id = self._task_sequence
@@ -108,6 +109,7 @@ class EPGController(QObject):
             loader,
             source,
             cancel_callback=lambda: not self._is_active_task(task_id),
+            **loader_kwargs,
         )
         self._workers[task_id] = worker
         worker.signals.progress.connect(self._on_task_progress)

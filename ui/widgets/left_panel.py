@@ -1,13 +1,10 @@
 from __future__ import annotations
 
-from collections import OrderedDict
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPixmap
-from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -21,8 +18,8 @@ from PyQt6.QtWidgets import (
 )
 
 from core.models import Channel, Program
-from ui.styles.themes import Themes
 from ui.widgets.channel_list_view import ChannelListView
+from ui.widgets.logo_provider import ChannelLogoProvider
 from ui.widgets.search_bar import SearchBar
 from ui.widgets.searchable_combo_box import SearchableComboBox, WheelSafeComboBox
 
@@ -40,112 +37,6 @@ _EMPTY_FAVORITES_TITLE = "No favorite channels"
 _EMPTY_FAVORITES_DETAIL = "Use the Favorite control while watching a channel to pin it here."
 _EMPTY_RECENT_TITLE = "Nothing played recently"
 _EMPTY_RECENT_DETAIL = "Recently watched channels will appear here after playback starts."
-
-
-_LOGO_CACHE_MAX_ENTRIES = 500
-_LOGO_TRANSFER_TIMEOUT_MS = 10_000
-
-
-class ChannelLogoProvider(QWidget):
-    logo_loaded = pyqtSignal(str, object)
-
-    def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent)
-        self._manager = QNetworkAccessManager(self)
-        self._manager.finished.connect(self._on_reply_finished)
-        self._cache: OrderedDict[str, QPixmap] = OrderedDict()
-        self._inflight: dict[QNetworkReply, str] = {}
-        self._theme_mode = "dark"
-
-    def set_theme_mode(self, mode: str) -> None:
-        self._theme_mode = mode
-        self._cache.clear()
-
-    def request_logo(self, source: str, fallback_text: str) -> QPixmap:
-        if not source:
-            return self._fallback_logo(fallback_text, self._theme_mode)
-
-        cached = self._cache.get(source)
-        if cached is not None:
-            self._cache.move_to_end(source)
-            return cached
-
-        if source.startswith(("http://", "https://")):
-            if source not in self._inflight.values():
-                request = QNetworkRequest(QUrl(source))
-                request.setTransferTimeout(_LOGO_TRANSFER_TIMEOUT_MS)
-                reply = self._manager.get(request)
-                assert reply is not None  # QNetworkAccessManager.get always returns a reply
-                self._inflight[reply] = source
-            fallback = self._fallback_logo(fallback_text, self._theme_mode)
-            self._cache_put(source, fallback)
-            return fallback
-
-        path = Path(source).expanduser()
-        if path.exists():
-            pixmap = QPixmap(str(path))
-            if not pixmap.isNull():
-                scaled = self._scale_logo(pixmap)
-                self._cache_put(source, scaled)
-                return scaled
-
-        fallback = self._fallback_logo(fallback_text, self._theme_mode)
-        self._cache_put(source, fallback)
-        return fallback
-
-    def _cache_put(self, source: str, pixmap: QPixmap) -> None:
-        self._cache[source] = pixmap
-        self._cache.move_to_end(source)
-        while len(self._cache) > _LOGO_CACHE_MAX_ENTRIES:
-            self._cache.popitem(last=False)
-
-    def _on_reply_finished(self, reply: QNetworkReply) -> None:
-        # Key by the string that was requested (not reply.url(), which redirects or
-        # normalisation can change) so the cached fallback is replaced and the list view,
-        # which tracks rows by channel.logo, is notified.
-        source = self._inflight.pop(reply, None)
-        if source is not None and reply.error() == QNetworkReply.NetworkError.NoError:
-            payload = reply.readAll().data()
-            pixmap = QPixmap()
-            if pixmap.loadFromData(payload):
-                scaled = self._scale_logo(pixmap)
-                self._cache_put(source, scaled)
-                self.logo_loaded.emit(source, scaled)
-        reply.deleteLater()
-
-    @staticmethod
-    def _scale_logo(pixmap: QPixmap) -> QPixmap:
-        return pixmap.scaled(
-            42,
-            42,
-            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-
-    @staticmethod
-    def _fallback_logo(text: str, mode: str = "dark") -> QPixmap:
-        size = 42
-        pixmap = QPixmap(size, size)
-        pixmap.fill(Qt.GlobalColor.transparent)
-
-        seed = max(1, sum(ord(char) for char in text))
-        hue = seed % 360
-        background = QColor.fromHsl(hue, 130, 108)
-        foreground = Themes.color(mode, "text")
-
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        path = QPainterPath()
-        path.addRoundedRect(0, 0, size, size, 12, 12)
-        painter.fillPath(path, background)
-        painter.setPen(foreground)
-        font = painter.font()
-        font.setBold(True)
-        font.setPointSize(14)
-        painter.setFont(font)
-        painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, (text[:1] or "?").upper())
-        painter.end()
-        return pixmap
 
 
 class CollectionStateWidget(QFrame):
@@ -442,7 +333,6 @@ class LeftPanel(QFrame):
             self.sort_combo.setCurrentIndex(index)
 
     def set_theme_mode(self, mode: str) -> None:
-        self._logo_provider.set_theme_mode(mode)
         for view in (self.channel_list, self.favorites_list, self.recent_list):
             view.set_theme_mode(mode)
 

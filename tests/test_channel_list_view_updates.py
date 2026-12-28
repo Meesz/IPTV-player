@@ -21,8 +21,11 @@ OFFSCREEN_ROW = 1900
 class _StubLogoProvider(QObject):
     logo_loaded = pyqtSignal(str, object)
 
-    def request_logo(self, _source: str, _name: str) -> QPixmap | None:
+    def pixmap(self, _source: str, _name: str) -> QPixmap | None:
         return None
+
+    def set_wanted(self, _view, _logos, _device_pixel_ratio: float) -> None:
+        pass
 
 
 class _RecordingDelegate(ChannelRowDelegate):
