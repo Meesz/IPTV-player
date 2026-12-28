@@ -3,6 +3,7 @@
 Every function that writes runs inside a transaction the caller opened.
 """
 
+import re
 import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -49,7 +50,8 @@ def plan_relink(conn: sqlite3.Connection, playlist: Playlist) -> Relink:
     """Decide which saved rows move to their one namesake's URL; reads only.
 
     A row stays if its URL still lists its name or it has no unique namesake. No row is ever
-    deleted or merged: one whose target another row keeps holding stays where it is.
+    deleted or merged: one that is in the way of a moving row, and whose name is not listed at
+    its URL, is parked at an address of its own.
     """
     moves: dict[str, list[tuple[str, int]]] = {}
     urls: dict[str, str] = {}
@@ -63,16 +65,17 @@ def plan_relink(conn: sqlite3.Connection, playlist: Playlist) -> Relink:
                 channel = playlist.find_namesake(row["name"], row["group_name"] or "")
                 if channel is not None:
                     wanted[row["row_id"]] = channel.url
-        moving = _unblocked(rows, wanted)
-        moves[table] = [(url, row_id) for row_id, url in moving.items()]
+        moving, parked = _place(playlist, rows, wanted)
+        changed = moving | parked
+        moves[table] = [(url, row_id) for row_id, url in changed.items()]
         for row in rows:
             if table == "favorites":
-                if row["row_id"] in moving:
-                    urls[row["url"]] = moving[row["row_id"]]
-            # History is what was played, so it decides, even for a row that cannot move itself.
-            elif row["row_id"] in wanted:
-                urls[row["url"]] = wanted[row["row_id"]]
-            else:
+                url = changed.get(row["row_id"])
+            else:  # History is what was played, so it decides, even for a row that cannot move itself.
+                url = parked.get(row["row_id"]) or wanted.get(row["row_id"])
+            if url:
+                urls[row["url"]] = url
+            elif table != "favorites":
                 urls.pop(row["url"], None)
     saved = conn.execute("SELECT value FROM settings WHERE key = 'last_channel_url'").fetchone()
     return Relink(moves, urls, urls.get(saved["value"]) if saved else None)
@@ -88,20 +91,36 @@ def apply_relink(conn: sqlite3.Connection, plan: Relink) -> None:
         conn.execute("UPDATE settings SET value = ? WHERE key = 'last_channel_url'", (plan.resume,))
 
 
-def _unblocked(rows: Sequence[sqlite3.Row], wanted: dict[int, str]) -> dict[int, str]:
-    """The part of ``wanted`` (rowid: target URL) that leaves every row with a URL of its own."""
-    by_target: dict[str, sqlite3.Row] = {}
+def _place(
+    playlist: Playlist, rows: Sequence[sqlite3.Row], wanted: dict[int, str]
+) -> tuple[dict[int, str], dict[int, str]]:
+    """``(moving, parked)`` as rowid: new URL, leaving every row with a URL of its own.
+
+    ``wanted`` is rowid: target URL, in the order in which rows get a contested one.
+    """
+    held = {row["url"] for row in rows if playlist.lists(row["url"], row["name"])}
+    first: dict[str, int] = {}
+    for row_id, target in wanted.items():
+        if target not in held:
+            first.setdefault(target, row_id)
+    moving = {row_id: target for target, row_id in first.items()}
+    taken = {row["url"] for row in rows} | first.keys()
+    parked: dict[int, str] = {}
     for row in rows:
-        if row["row_id"] in wanted:
-            by_target.setdefault(wanted[row["row_id"]], row)
-    chosen = {row["row_id"] for row in by_target.values()}
-    # A row that stays keeps its URL, which keeps the row wanting it where it is, and so on.
-    staying = [row["url"] for row in rows if row["row_id"] not in chosen]
-    while staying:
-        blocked = by_target.pop(staying.pop(), None)
-        if blocked is not None:
-            staying.append(blocked["url"])
-    return {row["row_id"]: target for target, row in by_target.items()}
+        if row["url"] in first and row["row_id"] not in moving:
+            parked[row["row_id"]] = url = _parking_url(playlist, row["url"], taken)
+            taken.add(url)
+    return moving, parked
+
+
+def _parking_url(playlist: Playlist, url: str, taken: set[str]) -> str:
+    """``url`` marked with a fragment that no entry and no saved row uses."""
+    base = re.sub(r"#unlisted\d*$", "", url) + "#unlisted"
+    parked, number = base, 1
+    while parked in taken or playlist.get_channel_by_url(parked):
+        number += 1
+        parked = f"{base}{number}"
+    return parked
 
 
 def _rewrite(conn: sqlite3.Connection, moves: dict[str, list[dict]]) -> None:

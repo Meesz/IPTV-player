@@ -175,9 +175,62 @@ def test_a_removed_entry_that_shifts_the_addresses_deletes_nothing(saved):
 
     playlist.relinked_urls = saved.repository.relink_source_data(playlist)
 
-    assert saved.pairs("favorites") == rows
-    assert saved.pairs("recent_channels") == rows
-    assert [playlist.locate(url, name, "News").url for name, url in rows[1:]] == ["http://x/1", "http://x/2"]
+    parked = [("A", "http://x/1#unlisted"), ("B", "http://x/1"), ("C", "http://x/2")]
+    assert saved.pairs("favorites") == parked
+    assert saved.pairs("recent_channels") == parked
+    assert [playlist.locate(url, name, "News").url for name, url in parked[1:]] == ["http://x/1", "http://x/2"]
+    assert playlist.locate("http://x/1#unlisted", "A", "News") is None
+
+
+def test_a_parked_row_decides_the_resume_address_and_the_same_list_changes_nothing_more(saved):
+    saved.star(("A", "http://x/1"), ("B", "http://x/2"))
+    saved.played(("B", "http://x/2"), ("A", "http://x/1"))
+    saved.settings.save_setting("last_channel_url", "http://x/1")
+    playlist = saved.playlist(("B", "http://x/1"))
+
+    playlist.relinked_urls = saved.repository.relink_source_data(playlist)
+
+    assert saved.settings.get_setting("last_channel_url") == "http://x/1#unlisted"
+    assert playlist.locate("http://x/1", "", "") is None
+    before = saved.rows("favorites"), saved.rows("recent_channels")
+    with saved.db.get_connection() as observer:
+        version = observer.execute("PRAGMA data_version").fetchone()[0]
+        saved.repository.relink_source_data(playlist)
+        assert observer.execute("PRAGMA data_version").fetchone()[0] == version
+    assert (saved.rows("favorites"), saved.rows("recent_channels")) == before
+
+
+def test_a_parked_row_moves_back_to_its_channel_when_it_is_listed_again(saved):
+    saved.star(("A", "http://x/1"), ("B", "http://x/2"))
+    saved.repository.relink_source_data(saved.playlist(("B", "http://x/1")))
+
+    saved.repository.relink_source_data(saved.playlist(("B", "http://x/1"), ("A", "http://x/3")))
+
+    assert saved.pairs("favorites") == [("A", "http://x/3"), ("B", "http://x/1")]
+
+
+def test_parking_skips_a_taken_address_and_never_piles_up_fragments(saved):
+    saved.star(("A", "http://x/1#unlisted"), ("B", "http://x/2"))
+
+    saved.repository.relink_source_data(saved.playlist(("B", "http://x/1#unlisted")))
+
+    assert saved.pairs("favorites") == [("A", "http://x/1#unlisted2"), ("B", "http://x/1#unlisted")]
+
+
+def test_a_lone_row_at_a_reused_address_stays_as_it_is(saved):
+    saved.star(("A", "http://x/1"))
+
+    assert saved.repository.relink_source_data(saved.playlist(("Renamed", "http://x/1"))) == {}
+
+    assert saved.pairs("favorites") == [("A", "http://x/1")]
+
+
+def test_a_row_listed_at_a_shared_address_is_never_parked(saved):
+    saved.star(("X", "http://x/1"), ("Y", "http://x/2"))
+
+    saved.repository.relink_source_data(saved.playlist(("X", "http://x/1"), ("Y", "http://x/1")))
+
+    assert saved.pairs("favorites") == [("X", "http://x/1"), ("Y", "http://x/2")]
 
 
 def test_an_entry_inserted_in_front_moves_the_whole_chain(saved):
@@ -269,7 +322,7 @@ def test_random_playlists_never_lose_or_misfile_a_saved_row(tmp_path):
     names, groups = ["A", "B", "C", "D", "E", "Unknown Channel"], ["News", "Sport"]
     urls = [f"http://x/{number}" for number in range(9)]
     saved = _Saved(tmp_path)
-    moved_rows = 0
+    moved_rows = parked_rows = 0
     for _ in range(150):
         with saved.db.transaction() as conn:
             conn.execute("DELETE FROM favorites")
@@ -305,13 +358,91 @@ def test_random_playlists_never_lose_or_misfile_a_saved_row(tmp_path):
             assert len(new_rows) == len(old_rows)
             assert [{**row, "url": ""} for row in new_rows] == [{**row, "url": ""} for row in old_rows]
             assert len({row["url"] for row in new_rows}) == len(new_rows)
+            listed = {(name, url) for name, _group, url in entries}
+            holders = {row["url"]: row["name"] for row in new_rows}
             for old, new in zip(old_rows, new_rows, strict=True):
                 if new["url"] != old["url"]:
-                    moved_rows += 1
-                    assert (new["name"], new["group_name"], new["url"]) in entries
-                    assert new["name"] != "Unknown Channel"
-                    assert (old["name"], old["url"]) not in {(name, url) for name, _group, url in entries}
+                    assert (old["name"], old["url"]) not in listed
+                    if new["url"] == old["url"] + "#unlisted":
+                        parked_rows += 1
+                        assert old["url"] in holders  # parked only to make room
+                    else:
+                        moved_rows += 1
+                        assert (new["name"], new["group_name"], new["url"]) in entries
+                        assert new["name"] != "Unknown Channel"
+                # Whoever can move finds its address free, or held by a row that is listed there.
+                namesake = playlist.find_namesake(old["name"], old["group_name"])
+                if (old["name"], old["url"]) not in listed and namesake is not None:
+                    assert (holders.get(namesake.url), namesake.url) in listed
+        after = {table: saved.rows(table) for table in before}
+        saved.repository.relink_source_data(playlist)
+        assert {table: saved.rows(table) for table in before} == after
     assert moved_rows > 50
+    assert parked_rows > 10
+
+
+def _lose_the_first_channel(qapp, window, path: Path, *played: str) -> None:
+    """Star and play A, B and C, then reload a list without A that reuses its address and B's."""
+    _write(path, ("A", "1"), ("B", "2"), ("C", "3"))
+    _reload(qapp, window, path)
+    for name in "ABC":
+        window._toggle_favorite(_channel(window, name))
+    for name in played:
+        window._on_channel_selected(_channel(window, name))
+    _write(path, ("B", "1"), ("C", "2"))
+    _reload(qapp, window, path)
+
+
+def _names(channels: list[Channel]) -> list[str]:
+    return sorted(c.name for c in channels)
+
+
+def test_page_down_in_favorites_moves_on_past_a_channel_that_followed(qapp, loaded_window, playlist_file, played_urls):
+    _lose_the_first_channel(qapp, loaded_window, playlist_file, "B")
+    loaded_window.left_panel.tabs.setCurrentIndex(1)
+
+    loaded_window._step_channel(1)
+
+    assert played_urls[-1] == "http://streams.example/2"
+    assert loaded_window._current_channel.name == "C"
+
+
+def test_playing_a_moved_channel_keeps_the_history_of_the_others(qapp, loaded_window, playlist_file):
+    _lose_the_first_channel(qapp, loaded_window, playlist_file, "A", "C", "B")
+
+    loaded_window._on_channel_selected(_channel(loaded_window, "C"))
+
+    assert _names(loaded_window.history_controller.get_recent_channels()) == ["A", "B", "C"]
+
+
+def test_unstarring_a_moved_channel_keeps_the_favorite_that_is_gone(
+    qapp, loaded_window, playlist_file, played_urls, monkeypatch
+):
+    _lose_the_first_channel(qapp, loaded_window, playlist_file)
+    toasts = []
+    monkeypatch.setattr(loaded_window, "show_notification", lambda message, *a, **k: toasts.append(message))
+
+    loaded_window._toggle_favorite(_channel(loaded_window, "B"))
+
+    remaining = loaded_window.favorites_controller.get_favorites()
+    assert _names(remaining) == ["A", "C"]
+    loaded_window._on_channel_selected(next(c for c in remaining if c.name == "A"))
+    assert played_urls == []
+    assert "no longer listed" in toasts[-1]
+
+
+def test_restart_resumes_the_last_channel_not_its_neighbour(
+    qapp, make_window, loaded_window, db_path, playlist_file, played_urls
+):
+    _lose_the_first_channel(qapp, loaded_window, playlist_file, "A", "B", "C")
+    loaded_window.close()
+    played_urls.clear()
+
+    window = make_window(db_path)
+    _wait_for_render(qapp, window)
+
+    assert played_urls == ["http://streams.example/2"]
+    assert window._current_channel.name == "C"
 
 
 def test_a_failed_relink_write_changes_no_row_and_the_load_goes_on(

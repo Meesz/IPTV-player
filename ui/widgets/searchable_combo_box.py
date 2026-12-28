@@ -32,7 +32,7 @@ class _PinnedFilterProxy(QSortFilterProxyModel):
         self._needle = ""
 
     def set_needle(self, text: str) -> None:
-        self._needle = fold_text(text).strip("._-")
+        self._needle = fold_text(text).strip(" ._-")
         self.invalidate()
 
     def is_pinned(self, source_row: int) -> bool:

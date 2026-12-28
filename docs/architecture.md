@@ -40,7 +40,7 @@ URL playlist downloads (`PlaylistService._download_with_retries`) make up to thr
 
 The playlist manager's **Test Source** probe runs as a cooperatively cancellable background task: closing the dialog or starting another probe cancels it, and late results are dropped instead of being applied to a row.
 
-Loading keeps the current list and playback until the new source has loaded; a failed or cancelled load leaves them in place. The Playlist Manager saves on every way of closing. If the active source's connection was edited, its old list is replaced by a reload, or dropped if that fails. Removing a source deletes its favorites and history. After an M3U load, saved favorites and history whose stream URL changed move to the one channel with the same name and group (`infra/db/source_data.py`); no row is deleted or merged. Xtream stream URLs are rebuilt from the account instead.
+Loading keeps the current list and playback until the new source has loaded; a failed or cancelled load leaves them in place. The Playlist Manager saves on every way of closing. If the active source's connection was edited, its old list is replaced by a reload, or dropped if that fails. Removing a source deletes its favorites and history. After an M3U load, saved favorites and history whose stream URL changed move to the one channel with the same name and group (`infra/db/source_data.py`); no row is deleted or merged. A row in the way of such a move, whose own name is no longer listed at its URL, is parked: only its URL gains an `#unlisted` fragment, so it plays nothing until its name is listed once again. Xtream stream URLs are rebuilt from the account instead.
 
 ## EPG Flow
 
@@ -116,7 +116,7 @@ Platform embedding behavior:
 
 Reliability: a watchdog treats a stream that does not start (15 s) or stops decoding (12 s) as failed; an ended or failed stream is reconnected up to five times with exponential delays. Starts in quick succession are debounced so zapping opens only the first and last channel. In fullscreen, mute, play, zapping and volume keys are forwarded to the main window.
 
-Shutdown: `MainWindow.closeEvent` saves settings, then calls `PlayerWidget.shutdown`, cancels playlist and EPG loading, and waits up to 2 seconds (`QThreadPool.waitForDone`) for background tasks. `PlayerWidget.shutdown` is idempotent: it stops the reconnect timer, stops the VLC player, leaves fullscreen and hides/schedules deletion of the fullscreen window, then releases the VLC player. VLC errors during shutdown are logged by exception type only. Close can therefore wait briefly if a background task on the shared global pool is still inside a blocking download or backoff wait; an in-flight HTTP request is not aborted.
+Shutdown: `MainWindow.closeEvent` reads the settings to keep, calls `PlayerWidget.shutdown`, cancels playlist and EPG loading, saves those settings, and then waits up to 2 seconds (`wait_for_background_tasks`) for background tasks. Loads run on private thread pools; the wait covers those and the global pool. `PlayerWidget.shutdown` is idempotent: it stops the reconnect timer, stops the VLC player, leaves fullscreen and hides/schedules deletion of the fullscreen window, then releases the VLC player. VLC errors during shutdown are logged by exception type only. Close can therefore wait briefly if a background task is still inside a blocking download or backoff wait; an in-flight HTTP request is not aborted.
 
 ## Error Handling
 

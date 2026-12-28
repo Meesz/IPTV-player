@@ -61,6 +61,15 @@ def test_filter_matches_any_part_case_insensitively_and_keeps_all(combo):
     assert _visible_texts(combo) == ["All", "Netherlands Kids"]
 
 
+@pytest.mark.parametrize("typed", ["uk ", " uk", "uk| "])
+def test_filter_ignores_spaces_at_the_edges(combo, typed):
+    combo.showPopup()
+
+    combo.search_field.setText(typed)
+
+    assert _visible_texts(combo) == ["All", "UK| SPORTS"]
+
+
 def test_no_match_shows_message(combo):
     combo.showPopup()
     combo.search_field.setText("zzz")

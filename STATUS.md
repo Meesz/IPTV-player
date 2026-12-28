@@ -9,7 +9,7 @@ Full audit and fix on branch `chore/defusedxml` (needs a new PR against `main`; 
 - `mypy --check-untyped-defs app core infra ui` is clean.
 
 ## Next steps
-1. Review, commit and open the PR.
+1. Open a PR for the pushed branch.
 2. Optional: add `--check-untyped-defs` to CI.
 3. Larger: move Xtream passwords to the OS keychain (see `docs/roadmap.md` Medium-Term).
 
