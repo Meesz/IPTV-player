@@ -1,9 +1,13 @@
 import os
+import re
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 from urllib.parse import urlencode, urlparse, urlunparse
+
+# A server address typed without a scheme: host or [IPv6], optional port, then nothing, a path or a query.
+_BARE_HOST_RE = re.compile(r"(\[[0-9a-fA-F:.%]+\]|[^\s/:?#\[\]]+)(:\d+)?([/?#]|$)")
 
 
 class PlaylistSourceType(str, Enum):
@@ -27,14 +31,17 @@ class XtreamCredentials:
         if not raw:
             return ""
 
+        # urlparse reads "host:8080" as scheme "host", so add the scheme before parsing.
+        if "://" not in raw and _BARE_HOST_RE.match(raw):
+            raw = f"http://{raw}"
         parsed = urlparse(raw)
         scheme = parsed.scheme.lower()
         netloc = parsed.netloc.lower()
         path = parsed.path.rstrip("/")
-        if path.endswith("/player_api.php"):
-            path = path[: -len("/player_api.php")]
-        elif path.endswith("/get.php"):
-            path = path[: -len("/get.php")]
+        for endpoint in ("/player_api.php", "/get.php", "/xmltv.php"):
+            if path.endswith(endpoint):
+                path = path[: -len(endpoint)]
+                break
         return urlunparse((scheme, netloc, path, "", "", "")).rstrip("/")
 
     def normalized(self) -> "XtreamCredentials":

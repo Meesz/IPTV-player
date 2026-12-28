@@ -74,9 +74,9 @@ def test_xtream_redacts_password_on_connection_error(monkeypatch, caplog):
     assert _SECRET not in caplog.text
 
 
-def test_redact_secrets_handles_urlencoded_and_trailing_password():
-    masked_mid = XtreamClient._redact_secrets("scheme://h/p?username=a&password=Sec%20ret&action=x")
-    masked_end = XtreamClient._redact_secrets("for url: https://h/p?username=a&password=Sec%20ret")
+def test_redact_text_handles_urlencoded_and_trailing_password():
+    masked_mid = redact_text("scheme://h/p?username=a&password=Sec%20ret&action=x")
+    masked_end = redact_text("for url: https://h/p?username=a&password=Sec%20ret")
     assert "Sec%20ret" not in masked_mid and "password=***" in masked_mid
     assert "Sec%20ret" not in masked_end and "password=***" in masked_end
 

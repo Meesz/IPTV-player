@@ -325,7 +325,7 @@ def test_xtream_json_honours_declared_charset(monkeypatch):
     monkeypatch.setattr(client.session, "get", lambda url, **kwargs: response)
     credentials = XtreamCredentials(server_url="https://provider.example", username="alice", password="secret")
 
-    assert client.validate_credentials(credentials)["name"] == "Café €"
+    assert client.validate_credentials(credentials).payload["name"] == "Café €"
 
 
 def test_xtream_json_declared_utf8_charset_tolerates_bom(monkeypatch):
@@ -335,7 +335,7 @@ def test_xtream_json_declared_utf8_charset_tolerates_bom(monkeypatch):
     monkeypatch.setattr(client.session, "get", lambda url, **kwargs: response)
     credentials = XtreamCredentials(server_url="https://provider.example", username="alice", password="secret")
 
-    assert client.validate_credentials(credentials)["name"] == "Café"
+    assert client.validate_credentials(credentials).payload["name"] == "Café"
 
 
 def test_xtream_json_utf8_without_charset(monkeypatch):
@@ -345,7 +345,7 @@ def test_xtream_json_utf8_without_charset(monkeypatch):
     monkeypatch.setattr(client.session, "get", lambda url, **kwargs: response)
     credentials = XtreamCredentials(server_url="https://provider.example", username="alice", password="secret")
 
-    assert client.validate_credentials(credentials)["name"] == "Café"
+    assert client.validate_credentials(credentials).payload["name"] == "Café"
 
 
 def test_xtream_invalid_json_still_raises_parsing_error(monkeypatch):

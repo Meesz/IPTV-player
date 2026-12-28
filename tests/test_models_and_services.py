@@ -28,7 +28,7 @@ from infra.db.settings_repository import SettingsRepository
 from infra.db.sqlite_connection import SQLiteConnection
 from infra.parsers.epg_parser import EPGParser
 from infra.parsers.m3u_parser import M3UParser
-from infra.providers.xtream_client import XtreamClient
+from infra.providers.xtream_client import XtreamAuth, XtreamClient
 from ui.controllers.epg_controller import EPGController
 from ui.controllers.main_controller import MainController
 from ui.controllers.playlist_controller import PlaylistController
@@ -969,12 +969,10 @@ def test_xtream_client_retries_http_over_https(monkeypatch, caplog):
     monkeypatch.setattr(client.session, "get", _fake_get)
 
     with caplog.at_level(logging.DEBUG, logger="infra.providers.xtream_client"):
-        client.validate_credentials(credentials)
+        auth = client.validate_credentials(credentials)
 
-    assert calls[0].startswith("http://")
-    assert calls[1].startswith("https://")
-    assert client.last_effective_credentials is not None
-    assert client.last_effective_credentials.server_url == "https://provider.example"
+    assert [call.split("://")[0] for call in calls] == ["http", "http", "https"]
+    assert auth.credentials.server_url == "https://provider.example"
     assert "Retrying Xtream authenticate request over HTTPS" in caplog.text
     assert "secret" not in caplog.text
 
@@ -999,20 +997,11 @@ def test_xtream_client_reports_dual_transport_failure(monkeypatch):
 
 def test_playlist_service_upgrades_xtream_reference_after_https_retry(tmp_path):
     class _FallbackXtreamClient:
-        def __init__(self):
-            self.last_effective_credentials = None
-
         def validate_credentials(self, credentials, **_kwargs):
-            self.last_effective_credentials = XtreamCredentials(
-                server_url="https://provider.example",
-                username=credentials.username,
-                password=credentials.password,
-                output=credentials.output,
-            )
-            return {"user_info": {"auth": 1, "status": "Active"}}
+            secure = replace(credentials, server_url="https://provider.example")
+            return XtreamAuth(secure, {"user_info": {"auth": 1, "status": "Active"}})
 
         def fetch_live_channels(self, credentials, **_kwargs):
-            self.last_effective_credentials = credentials
             return [
                 Channel(
                     name="News",

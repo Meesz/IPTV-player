@@ -64,7 +64,7 @@ def _validate_with_payload(monkeypatch, payload):
 
     monkeypatch.setattr(client.session, "get", lambda *args, **kwargs: json_response(payload))
     credentials = XtreamCredentials(server_url="https://provider.example", username="alice", password="secret")
-    return client.validate_credentials(credentials)
+    return client.validate_credentials(credentials).payload
 
 
 @pytest.mark.parametrize("status", ["Banned", "Disabled", "BANNED", "disabled", " Banned "])

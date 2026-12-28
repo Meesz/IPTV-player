@@ -12,7 +12,7 @@ from requests.exceptions import HTTPError, RequestException, Timeout
 from core import limits
 from core.bounded_download import USER_AGENT, read_bounded, temporary_download
 from core.errors import NetworkError, ParsingError, ValidationError
-from core.models import Channel, ChannelQuery, Playlist, PlaylistReference, PlaylistSourceType
+from core.models import Channel, ChannelQuery, ParseWarning, Playlist, PlaylistReference, PlaylistSourceType
 from core.redaction import redact_identity, redact_text, redact_url
 from infra.db.playlist_repository import PlaylistRepository
 from infra.parsers.m3u_parser import M3UParser
@@ -336,8 +336,8 @@ class PlaylistService:
         self._ensure_not_cancelled(cancel_callback)
         self._emit_progress(progress_callback, "Authenticating Xtream source")
         try:
-            self.xtream_client.validate_credentials(credentials, cancel_callback=cancel_callback)
-            effective_credentials = self.xtream_client.last_effective_credentials or credentials
+            auth = self.xtream_client.validate_credentials(credentials, cancel_callback=cancel_callback)
+            effective_credentials = auth.credentials
             logger.debug(
                 "Xtream authentication phase succeeded for %s",
                 effective_credentials.redacted_summary(),
@@ -350,9 +350,11 @@ class PlaylistService:
             raise
         self._ensure_not_cancelled(cancel_callback)
         self._emit_progress(progress_callback, "Fetching Xtream live channels")
+        warnings: list[ParseWarning] = []
         try:
-            channels = self.xtream_client.fetch_live_channels(effective_credentials, cancel_callback=cancel_callback)
-            effective_credentials = self.xtream_client.last_effective_credentials or effective_credentials
+            channels = self.xtream_client.fetch_live_channels(
+                effective_credentials, cancel_callback=cancel_callback, warnings=warnings
+            )
         except (ValidationError, NetworkError, ParsingError):
             logger.exception(
                 "Xtream live channel fetch failed for %s",
@@ -379,6 +381,7 @@ class PlaylistService:
             source_path=effective_reference.source_identity,
             source_reference=effective_reference,
             channels=channels,
+            parse_warnings=warnings,
         )
         self._ensure_not_cancelled(cancel_callback)
         if update_current:
