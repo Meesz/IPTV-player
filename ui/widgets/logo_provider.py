@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
-from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QSize, Qt, QUrl, pyqtSignal
+from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QImageReader, QPainter, QPainterPath, QPixmap
 from PyQt6.QtNetwork import QHostInfo, QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
@@ -23,6 +23,9 @@ _TRANSFER_TIMEOUT_MS = 10_000
 _MAX_BYTES = 2 * 1024 * 1024
 _MAX_PIXELS = 3072 * 3072  # Qt decodes a PNG in full before scaling it
 _MAX_REDIRECTS = 5
+_DEADLINE_SECONDS = 30.0  # for all hops of one logo; the transfer timeout restarts with every byte
+# Raster formats only: an SVG may name local files or network shares, which Qt then opens.
+_RASTER_FORMATS = frozenset({b"png", b"jpeg", b"gif", b"webp", b"bmp", b"ico"})
 _RETRY_SECONDS = 60.0
 _LASTING_RETRY_SECONDS = 600.0  # 404 and blocked addresses
 _CACHE_MAX_ENTRIES = 500
@@ -38,6 +41,7 @@ class _Job:
     key: _Key
     url: str  # the current redirect hop
     redirects: int = 0
+    deadline: float | None = None  # set by the first request
 
 
 def fallback_color(hue: int) -> QColor:
@@ -114,7 +118,8 @@ class ChannelLogoProvider(QObject):
         for jobs in self._waiting.values():
             jobs[:] = [job for job in jobs if job.key in wanted]
         busy = {job.key for job in self._active_jobs()}
-        self._queue = [_Job(key, key[0]) for key in wanted if key not in busy]
+        queued = {job.key: job for job in self._queue}  # may be part way through its redirects
+        self._queue = [queued.get(key) or _Job(key, key[0]) for key in wanted if key not in busy]
         self._pump()
 
     def _active_jobs(self) -> list[_Job]:
@@ -129,7 +134,9 @@ class ChannelLogoProvider(QObject):
                 self._start(job)
 
     def _start(self, job: _Job) -> None:
-        verdict = check_address(QUrl(job.url).host(), job.key[1], self._known_addresses)
+        # The name as Qt puts it on the wire; empty when Qt cannot encode it.
+        host = QUrl(job.url).host(QUrl.ComponentFormattingOption.EncodeUnicode)
+        verdict = check_address(host, job.key[1], self._known_addresses) if host else False
         if verdict is False:
             self._fail(job.key, _LASTING_RETRY_SECONDS)
         elif verdict is not True:
@@ -158,8 +165,8 @@ class ChannelLogoProvider(QObject):
     def _resolved(self, host: str, addresses: list[str]) -> None:
         expires = time.monotonic() + _HOST_TTL_SECONDS
         _bounded_put(self._hosts, host, (expires, addresses), _HOST_CACHE_MAX_ENTRIES)
-        for job in self._waiting.pop(host, []):
-            self._start(job)
+        # All of them held one slot together, so _pump starts them as slots allow.
+        self._queue[:0] = self._waiting.pop(host, [])
         self._pump()
 
     def _get(self, job: _Job) -> None:
@@ -176,6 +183,13 @@ class ChannelLogoProvider(QObject):
         assert reply is not None  # QNetworkAccessManager.get always returns a reply
         self._running[reply] = job
         reply.downloadProgress.connect(partial(self._on_progress, reply))
+        now = time.monotonic()
+        if job.deadline is None:
+            job.deadline = now + _DEADLINE_SECONDS
+        timer = QTimer(reply)  # goes when the reply does
+        timer.setSingleShot(True)
+        timer.timeout.connect(reply.abort)
+        timer.start(max(0, round((job.deadline - now) * 1000)))
 
     def _on_progress(self, reply: QNetworkReply, received: int, total: int) -> None:
         if max(received, total) > _MAX_BYTES and reply in self._running:
@@ -204,7 +218,7 @@ class ChannelLogoProvider(QObject):
         if job.redirects >= _MAX_REDIRECTS or url.scheme() not in {"http", "https"} or downgrade:
             self._fail(job.key, _RETRY_SECONDS)
             return
-        self._start(_Job(job.key, url.toString(), job.redirects + 1))
+        self._start(_Job(job.key, url.toString(), job.redirects + 1, job.deadline))
 
     def _load_file(self, key: _Key) -> None:
         if not may_read_file(*key):
@@ -225,6 +239,9 @@ class ChannelLogoProvider(QObject):
 
     def _decode(self, reader: QImageReader) -> QPixmap | None:
         reader.setDecideFormatFromContent(True)
+        # Asked before size() or read(): those already parse the picture.
+        if reader.format().data() not in _RASTER_FORMATS:
+            return None
         size = reader.size()
         if not size.isValid() or size.width() * size.height() > _MAX_PIXELS:
             return None

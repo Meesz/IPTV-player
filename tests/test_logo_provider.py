@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import gzip
 import io
+import os
 import socket
+import struct
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -19,7 +24,7 @@ from requests.adapters import HTTPAdapter
 from urllib3 import HTTPResponse
 
 from core import bounded_download
-from core.address_rule import BLOCKED_GUIDE_MESSAGE, check_address, is_public
+from core.address_rule import BLOCKED_GUIDE_MESSAGE, check_address, is_public, may_read_file
 from core.errors import NetworkError
 from core.models import Channel
 from core.services.epg_service import EPGService
@@ -290,8 +295,21 @@ def test_only_a_local_playlist_may_name_a_local_file(provider, tmp_path, monkeyp
     assert str(path) not in provider._cache
 
 
-@pytest.mark.parametrize("source", [r"\\host\share\x.png", "//host/share/x.png", r"\/host\x.png", r"\\?\UNC\h\x.png"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        r"\\host\share\x.png",
+        "//host/share/x.png",
+        r"\/host\x.png",
+        r"\\?\UNC\h\x.png",
+        r"\??\UNC\host\share\x.png",
+        "/??/UNC/host/share/x.png",
+        "~/x.png",  # with a home on a network share
+    ],
+)
 def test_network_paths_are_refused_even_for_local_playlists(provider, monkeypatch, source):
+    monkeypatch.setenv("HOME", "//host/share")
+    assert not may_read_file(source, FILE_SOURCE)
     touched: list[str] = []
     monkeypatch.setattr(logo_module.Path, "is_file", lambda self: touched.append(str(self)) or False)
 
@@ -340,10 +358,23 @@ def test_fallback_letters_reach_text_contrast():
         "::ffff:127.0.0.1",
         "224.0.0.1",
         "not an address",
+        "64:ff9b::7f00:1",  # NAT64
+        "64:ff9b::c0a8:101",
+        "64:ff9b:1::a00:1",
+        "2002:c0a8:101::1",  # 6to4
+        "::7f00:1",  # IPv4-compatible
+        "::c0a8:101",
+        "::",
+        "fec0::1",  # site-local
     ],
 )
 def test_non_public_addresses(address):
     assert not is_public(address)
+
+
+@pytest.mark.parametrize("address", ["64:ff9b::5db8:d70e", "64:ff9b:1::5db8:d70e", "2002:5db8:d70e::1", "2606:4700::1"])
+def test_ipv6_forms_of_public_addresses_stay_allowed(address):
+    assert is_public(address)
 
 
 @pytest.mark.parametrize(
@@ -489,6 +520,264 @@ def test_qt_network_follows_redirects_and_stops_at_the_size_limit(qapp):
         provider.deleteLater()
         server.shutdown()
         server.server_close()
+
+
+# --- raster formats only ------------------------------------------------------------------
+
+
+class _OpenWatch:
+    """Reports whether a file was opened, through Linux inotify."""
+
+    def __init__(self, path):
+        libc = ctypes.CDLL(None, use_errno=True)
+        self.fd = libc.inotify_init1(os.O_NONBLOCK)
+        assert libc.inotify_add_watch(self.fd, os.fsencode(path), 0x20) >= 0  # IN_OPEN
+
+    def opened(self) -> bool:
+        try:
+            return bool(os.read(self.fd, 4096))
+        except BlockingIOError:
+            return False
+
+    def close(self) -> None:
+        os.close(self.fd)
+
+
+def _svg_naming(path) -> bytes:
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="8" height="8">'
+        f'<image width="8" height="8" xlink:href="{path}"/></svg>'
+    ).encode()
+
+
+_PDF = (
+    b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
+    b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF"
+)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="watches file opens with inotify")
+@pytest.mark.parametrize("kind", ["svg", "svgz", "pdf"])
+@pytest.mark.parametrize("origin", ["network", "file"])
+def test_vector_formats_are_refused_and_open_nothing(provider, tmp_path, kind, origin):
+    secret = tmp_path / "secret.png"
+    secret.write_bytes(_png_bytes())
+    svg = _svg_naming(secret)
+    payload = {"svg": svg, "svgz": gzip.compress(svg), "pdf": _PDF}[kind]
+    if origin == "file":
+        source = str(tmp_path / "logo.png")  # the name says nothing about the content
+        (tmp_path / "logo.png").write_bytes(payload)
+    else:
+        source = "http://public.example/logo.png"
+    watch = _OpenWatch(secret)
+    try:
+        _want(provider, source)
+        if origin == "network":
+            provider.requests[0].finish(payload)
+
+        assert not watch.opened()
+        assert source not in provider._cache
+        assert (source, FILE_SOURCE) in provider._failed
+    finally:
+        watch.close()
+
+
+def _animated_gif() -> bytes:
+    header = b"GIF89a" + struct.pack("<HH", 1, 1) + b"\x80\x00\x00" + b"\xff\x00\x00\x00\x00\xff"
+    loop = b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
+    control = b"\x21\xf9\x04\x00\x0a\x00\x00\x00"
+    frame = b"\x2c" + struct.pack("<HHHH", 0, 0, 1, 1) + b"\x00\x02\x02"
+    red, blue = control + frame + b"\x44\x01\x00", control + frame + b"\x4c\x01\x00"
+    return header + loop + red + blue + b"\x3b"
+
+
+def _encoded(fmt: str, color: str = "red") -> bytes:
+    image = QImage(16, 16, QImage.Format.Format_RGB32)
+    image.fill(QColor(color))
+    data = QByteArray()
+    buffer = QBuffer(data)
+    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+    assert image.save(buffer, fmt, 80)  # Qt cannot read the 36-byte lossless WebP it writes at 100
+    return bytes(data.data())
+
+
+def _animated_webp() -> bytes:
+    def chunk(tag: bytes, body: bytes) -> bytes:
+        return tag + struct.pack("<I", len(body)) + body + b"\0" * (len(body) % 2)
+
+    def u24(value: int) -> bytes:
+        return value.to_bytes(3, "little")
+
+    body = chunk(b"VP8X", b"\x02\0\0\0" + u24(15) + u24(15)) + chunk(b"ANIM", bytes(6))
+    for color in ("red", "blue"):
+        still = _encoded("WEBP", color)
+        offset = 12
+        while still[offset : offset + 4] not in (b"VP8 ", b"VP8L"):
+            offset += 8 + int.from_bytes(still[offset + 4 : offset + 8], "little")
+        body += chunk(b"ANMF", u24(0) + u24(0) + u24(15) + u24(15) + u24(100) + b"\x02" + still[offset:])
+    return b"RIFF" + struct.pack("<I", len(body) + 4) + b"WEBP" + body
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        _animated_gif,
+        _animated_webp,
+        lambda: _encoded("ICO"),
+        lambda: _encoded("JPEG"),
+        lambda: _encoded("BMP"),
+        lambda: _encoded("WEBP"),
+        _png_bytes,
+    ],
+    ids=["gif", "animated-webp", "ico", "jpeg", "bmp", "webp", "png"],
+)
+def test_raster_formats_give_their_first_picture(provider, make):
+    source = "http://public.example/logo"
+    _want(provider, source)
+
+    provider.requests[0].finish(make())
+
+    color = provider._cache[source].toImage().pixelColor(15, 15)
+    assert color.red() > 200
+    assert color.blue() < 60
+
+
+# --- one name for check and connection ----------------------------------------------------
+
+IDN_SOURCE = "url::http://faß.example/list.m3u"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://faß.evil.com/a.png",
+        "http://xn--fa-hia.evil.com/a.png",
+        "http://fa%C3%9F.evil.com/a.png",
+        "http://user@faß.evil.com./a.png",
+    ],
+)
+def test_the_name_looked_up_is_the_one_qt_connects_to(provider, url):
+    _want(provider, url, identity=PUBLIC_SOURCE)
+
+    assert [host.rstrip(".") for host in provider.lookups] == ["xn--fa-hia.evil.com"]
+
+
+def test_a_redirect_hop_is_checked_under_the_name_qt_connects_to(provider):
+    _want(provider, "http://cdn.example/a.png", identity=PUBLIC_SOURCE)
+    provider._resolved("cdn.example", ADDRESSES["cdn.example"])
+
+    provider.requests[0].finish(status=302, target="http://faß.evil.com/b.png")
+
+    assert provider.lookups[-1] == "xn--fa-hia.evil.com"
+
+
+@pytest.mark.parametrize("url", ["http://a b/x.png", "http://fa\u00ad\u200ds.example/x.png", "http://a..b/x.png"])
+def test_a_host_qt_cannot_encode_fails_without_a_lookup(provider, url):
+    _want(provider, url, identity=PUBLIC_SOURCE)
+
+    assert provider.lookups == []
+    assert provider.requests == []
+    assert (url, PUBLIC_SOURCE) in provider._failed
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://%31%32%37.0.0.1/",
+        "http://\uff11\uff12\uff17.0.0.1/",  # full-width digits
+        "http://127\u30020\u30020\u30021./",  # ideographic full stops
+        "http://\u24dbocalhost/",  # circled letter
+        "http://public.example\\@127.0.0.1/",
+    ],
+)
+def test_other_spellings_of_a_local_address_are_blocked(provider, url):
+    _want(provider, url, identity=PUBLIC_SOURCE)
+    provider._resolved("public.example", ADDRESSES["public.example"])  # the own host is looked up too
+
+    assert provider.requests == []
+    assert (url, PUBLIC_SOURCE) in provider._failed
+
+
+@pytest.mark.parametrize("host", ["faß.example", "xn--fa-hia.example", "FAẞ.example."])
+def test_own_international_host_matches_in_both_spellings(host):
+    assert check_address(host, IDN_SOURCE, lambda _name: ["10.0.0.1"]) is True
+
+
+@pytest.mark.parametrize(
+    ("host", "identity"),
+    [
+        ("xn--fa-hia.example", IDN_SOURCE),
+        ("a_b.xn--fa-hia.example", "url::http://a_b.faß.example/list.m3u"),
+    ],
+)
+def test_own_host_with_international_name_needs_no_lookup(host, identity):
+    assert check_address(host, identity, lambda _name: ["10.0.0.1"]) is True
+
+
+def test_a_lookalike_of_the_own_international_host_is_not_the_own_host():
+    lookup = {"fass.example": ["10.0.0.1"], "xn--fa-hia.example": ["93.184.215.14"]}.get
+
+    assert check_address("fass.example", IDN_SOURCE, lookup) is False
+
+
+# --- queue limit and deadline -------------------------------------------------------------
+
+
+def test_jobs_waiting_for_one_host_keep_the_limit_and_order(provider):
+    sources = [f"http://cdn.example/{n}.png" for n in range(20)]
+    _want(provider, *sources, identity=PUBLIC_SOURCE)
+
+    provider._resolved("cdn.example", ADDRESSES["cdn.example"])
+
+    assert _urls(provider.requests) == sources[:8]
+    provider.requests[0].finish(_png_bytes())
+    assert _urls(provider.requests)[8:] == sources[8:9]
+
+
+def test_a_job_dropped_while_its_lookup_runs_is_not_started(provider):
+    sources = [f"http://cdn.example/{n}.png" for n in range(3)]
+    _want(provider, *sources, identity=PUBLIC_SOURCE)
+    _want(provider, sources[2], identity=PUBLIC_SOURCE)
+
+    provider._resolved("cdn.example", ADDRESSES["cdn.example"])
+
+    assert _urls(provider.requests) == sources[2:]
+
+
+def test_a_queued_redirect_hop_survives_a_new_report(provider):
+    sources = [f"http://public.example/{n}.png" for n in range(10)]
+    _want(provider, *sources, identity=PUBLIC_SOURCE)
+    for number in (0, 1):
+        provider.requests[number].finish(status=302, target=f"http://cdn.example/{number}.png")
+    provider._resolved("cdn.example", ADDRESSES["cdn.example"])
+    _want(provider, *sources, identity=PUBLIC_SOURCE)
+    started = len(provider.requests)
+
+    provider.requests[2].finish(_png_bytes())
+
+    assert _urls(provider.requests[started:]) == ["http://cdn.example/1.png"]
+
+
+def test_a_logo_that_takes_too_long_is_given_up(provider, monkeypatch):
+    monkeypatch.setattr(logo_module, "_DEADLINE_SECONDS", 0.05, raising=False)
+    source = "http://public.example/a.png"
+    _want(provider, source)
+
+    QTest.qWait(200)
+
+    assert provider.requests[0].aborted
+    assert (source, FILE_SOURCE) in provider._failed
+    assert not provider._running
+
+
+def test_redirects_share_one_deadline(provider, clock):
+    _want(provider, "http://public.example/a.png")
+    clock[0] += 29.95
+    provider.requests[0].finish(status=302, target="/b.png")
+
+    QTest.qWait(250)
+
+    assert provider.requests[1].aborted
 
 
 # --- guide download -------------------------------------------------------------------------

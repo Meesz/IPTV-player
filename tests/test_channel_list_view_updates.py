@@ -230,6 +230,18 @@ def test_wheel_over_a_closed_filter_combo_changes_nothing(qapp, combo_type):
     assert combo.currentIndex() == 1
 
 
+def test_a_logo_shared_by_many_rows_is_one_change(qapp):
+    model = ChannelListModel(_StubLogoProvider())
+    model.set_channels([Channel(name=f"C{n}", url=f"u{n}", logo="other" if n in (0, 5) else "l") for n in range(6)])
+    spans: list[tuple[int, int]] = []
+    model.dataChanged.connect(lambda first, last, _roles: spans.append((first.row(), last.row())))
+
+    model.notify_logo_changed("l")
+    model.notify_logo_changed("unknown")
+
+    assert spans == [(1, 4)]
+
+
 def test_model_still_emits_role_specific_data_changed(qapp):
     model = ChannelListModel(_StubLogoProvider())
     model.set_channels([Channel(name="A", url="u", logo="l", epg_id="e")])

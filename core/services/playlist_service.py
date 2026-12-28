@@ -181,7 +181,8 @@ class PlaylistService:
 
     def query_channels(self, playlist: Playlist, query: ChannelQuery) -> list[Channel]:
         selected_category = query.category or ALL_CATEGORIES
-        words = [word for word in map(_fold, query.text.split()) if word]
+        # A separator at a word's edge is gone from the names once folded ("NPO 1 - Extra", "rtl-").
+        words = [word for word in (_fold(part).strip("._-") for part in query.text.split()) if word]
 
         if selected_category == ALL_CATEGORIES:
             channels = list(playlist.channels)

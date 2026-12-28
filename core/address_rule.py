@@ -8,12 +8,14 @@ Addresses the user typed are not checked at all. DNS rebinding is deliberately n
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 import socket
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
 
+import idna  # requests depends on it
 from requests import PreparedRequest, Response
 from requests.adapters import HTTPAdapter
 from urllib3.util import parse_url
@@ -29,11 +31,16 @@ _NUMERIC_HOST_RE = re.compile(r"(?:(?:0x[0-9a-f]+|[0-9]+)(?:\.|$))+")
 
 
 def normalize_host(host: str) -> str:
-    host = host.strip().strip("[]").rstrip(".").lower()
-    try:
-        return host.encode("idna").decode("ascii")
-    except UnicodeError:
-        return host
+    """``host`` as Qt and requests send it: IDNA 2008, so that "faß" does not turn into "fass"."""
+    host = host.strip().strip("[]").lower()
+    if not host.isascii():
+        try:
+            # Label by label: a whole-name encode refuses the underscores some hosts have.
+            labels = idna.uts46_remap(host, std3_rules=False).split(".")
+            host = ".".join(label if label.isascii() else idna.alabel(label).decode() for label in labels)
+        except idna.IDNAError:
+            pass
+    return host.rstrip(".")
 
 
 def literal_addresses(host: str) -> list[str] | None:
@@ -63,13 +70,27 @@ def resolve_host(host: str) -> list[str]:
     return [str(entry[4][0]) for entry in found]
 
 
+# NAT64 (RFC 6052, 8215) and the old IPv4-compatible form: the IPv4 address is in the last 32 bits
+_EMBEDDING_NETWORKS = tuple(map(ipaddress.IPv6Network, ("64:ff9b::/96", "64:ff9b:1::/48", "::/96")))
+
+
+def _embedded_ipv4(ip: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
+    if ip.ipv4_mapped or ip.sixtofour:
+        return ip.ipv4_mapped or ip.sixtofour
+    if any(ip in network for network in _EMBEDDING_NETWORKS):
+        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return None
+
+
 def is_public(address: str) -> bool:
     try:
-        ip = ipaddress.ip_address(address.partition("%")[0])
+        ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(address.partition("%")[0])
     except ValueError:
         return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.is_site_local:
+            return False
+        ip = _embedded_ipv4(ip) or ip
     return ip.is_global and not ip.is_multicast
 
 
@@ -78,7 +99,14 @@ def may_read_file(path: str, source_identity: str) -> bool:
 
     Only local playlists may, and never a network path: opening \\\\host\\share signs in to that host.
     """
-    return source_identity.startswith("file::") and not path.replace("\\", "/").startswith("//")
+    if not source_identity.startswith("file::"):
+        return False
+    try:
+        forms = (path, os.path.expanduser(path))  # the home directory may itself be a share
+    except ValueError:  # "~" followed by a NUL
+        return False
+    # "\??\UNC\host\share" is the NT spelling of the same thing
+    return not any(form.replace("\\", "/").startswith(("//", "/??/")) for form in forms)
 
 
 def _source_host(source_identity: str) -> str:

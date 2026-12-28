@@ -157,6 +157,34 @@ def test_loading_playlist_populates_list_settings_and_library(loaded_window, db_
     assert saved.path == str(playlist_file)
 
 
+def test_channel_sharing_its_url_keeps_its_name_after_reload_and_source_switch(
+    qapp, make_window, db_path, playlist_file, tmp_path, played_urls
+):
+    url = "http://streams.example/shared"
+    twins = tmp_path / "twins.m3u"
+    twins.write_text(
+        f'#EXTM3U\n#EXTINF:-1 group-title="One",Alpha\n{url}\n#EXTINF:-1 group-title="Two",Beta\n{url}\n',
+        encoding="utf-8",
+    )
+    window = make_window(db_path)
+    window.playlist_controller.load_playlist(str(twins))
+    _wait_for_render(qapp, window)
+    alpha = _activate_first_channel(qapp, window)
+    assert alpha.name == "Alpha"
+
+    window.playlist_controller.load_playlist(str(twins))
+    _pump_until(qapp, lambda: window._load is None)
+    assert (window._current_channel.name, window._current_channel.group) == ("Alpha", "One")
+
+    window.playlist_controller.load_playlist(str(playlist_file))
+    _pump_until(qapp, lambda: window._load is None)
+    played_urls.clear()
+    window.left_panel.recent_list.channel_activated.emit(alpha)
+    _pump_until(qapp, lambda: played_urls)
+
+    assert (window._current_channel.name, window._current_channel.group) == ("Alpha", "One")
+
+
 def test_pending_channel_follows_a_source_upgraded_to_https(loaded_window):
     old, new = (
         PlaylistReference(

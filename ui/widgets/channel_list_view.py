@@ -242,9 +242,9 @@ class ChannelListModel(QStringListModel):
         )
 
     def notify_logo_changed(self, source: str) -> None:
-        for row in self._rows_by_logo_source.get(source, []):
-            index = self.index(row)
-            self.dataChanged.emit(index, index, [self.LogoPixmapRole])
+        # One change over the span: a logo shared by every row would else signal 57k times.
+        if rows := self._rows_by_logo_source.get(source):
+            self._emit_rows(rows[0], rows[-1], [self.LogoPixmapRole])
 
 
 class ChannelRowDelegate(QStyledItemDelegate):

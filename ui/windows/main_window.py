@@ -122,6 +122,8 @@ class MainWindow(QMainWindow):
         self._pending_channel_url = settings.last_channel_url or ""
         # Set only when a load is started to play a channel; at startup the saved category wins.
         self._pending_channel_group = ""
+        # Tells entries sharing a URL apart. Not stored, so at startup the last of them wins.
+        self._pending_channel_name = ""
         self._load: _Load | None = None
         # Zapping: the last Page Up/Down target and the Recent order it walks through.
         self._zap_key: tuple[str, str] | None = None
@@ -451,6 +453,7 @@ class MainWindow(QMainWindow):
     def _clear_pending_channel(self) -> None:
         self._pending_channel_url = ""
         self._pending_channel_group = ""
+        self._pending_channel_name = ""
 
     def _end_load(self) -> None:
         self._load = None
@@ -496,7 +499,8 @@ class MainWindow(QMainWindow):
         if before and reference and reference.source_type == PlaylistSourceType.XTREAM and before.xtream:
             # The address or password in the stream URL may have changed.
             url = stream_url_rebinder(before.normalized_xtream(), reference.normalized_xtream())(url)
-        return playlist.get_channel_by_url(url) or replace(channel, url=url, playlist_path=playlist.source_path)
+        found = playlist.find_channel(url, channel.name, channel.group)
+        return found or replace(channel, url=url, playlist_path=playlist.source_path)
 
     def _on_playlist_loaded(self, playlist: Playlist) -> None:
         replaced = playlist.replaced_reference
@@ -589,7 +593,9 @@ class MainWindow(QMainWindow):
     def _restore_pending_channel(self, playlist: Playlist) -> None:
         if not self._pending_channel_url:
             return
-        channel = playlist.get_channel_by_url(self._pending_channel_url)
+        channel = playlist.find_channel(
+            self._pending_channel_url, self._pending_channel_name, self._pending_channel_group
+        )
         self._clear_pending_channel()
         if channel:
             self._play_channel(channel)
@@ -703,6 +709,7 @@ class MainWindow(QMainWindow):
             self.playlist_controller.load_playlist(reference)
             self._pending_channel_url = channel.url
             self._pending_channel_group = channel.group
+            self._pending_channel_name = channel.name
             return
 
         self._play_channel(channel)

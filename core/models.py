@@ -335,6 +335,14 @@ class Playlist:
     def get_channel_by_url(self, url: str) -> Channel | None:
         return self._url_index.get(url)
 
+    def find_channel(self, url: str, name: str, group: str) -> Channel | None:
+        """The entry with ``url``; of several, by ``name``, then ``group``, else (or unnamed) the last."""
+        last = self.get_channel_by_url(url)
+        if last is None or not name:
+            return last
+        matches = (channel for channel in reversed(self.channels) if channel.url == url)
+        return max(matches, key=lambda channel: (channel.name == name, channel.group == group))
+
 
 @dataclass
 class Program:
