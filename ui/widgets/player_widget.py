@@ -768,6 +768,9 @@ class PlayerWidget(QFrame):
             self.fullscreen_window = FullscreenPlayerWindow()
             self.fullscreen_window.exit_requested.connect(self._exit_fullscreen)
             self.fullscreen_window.key_forwarded.connect(self._forward_key)
+        # A window of its own does not inherit the theme; without it messages are dark on light grey.
+        if top_level is not None:
+            self.fullscreen_window.setStyleSheet(top_level.styleSheet())
 
         self.setParent(self.fullscreen_window)
         self.fullscreen_window.set_player_widget(self)

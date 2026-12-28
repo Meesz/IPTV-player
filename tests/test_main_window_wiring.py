@@ -1122,6 +1122,53 @@ def test_error_toasts_stay_longer_and_close_on_click(qapp, make_window, db_path)
     assert toast.timer.interval() == 3000
 
 
+# Longer than any one message in the code, as a download error with its reason can be.
+_LONG_TOAST = (
+    "Failed to download the guide this playlist offers: the connection to the server timed out. "
+    "The server redirected to an unsupported address. Try again later or ask your provider."
+)
+
+
+@pytest.mark.parametrize("point_size", [10, 15])
+@pytest.mark.parametrize(("width", "height"), [(1024, 720), (1366, 768)])
+def test_long_toast_sits_top_right_above_the_video(qapp, make_window, db_path, width, height, point_size):
+    original = QApplication.font()
+    font = QFont(original)
+    try:
+        font.setPointSizeF(point_size)
+        QApplication.setFont(font)
+        window = make_window(db_path)
+        window.resize(width, height)
+        window.show()
+        qapp.processEvents()
+        toast = window.notification
+        window.show_notification(_LONG_TOAST, NotificationType.ERROR)
+
+        def check() -> None:
+            qapp.processEvents()
+            area = toast.geometry()
+            assert window.rect().contains(area)
+            assert area.right() + 1 == window.width() - 12
+            assert area.bottom() <= window.toolbar.geometry().bottom()
+            video_top = window.right_panel.player_widget.mapTo(window, QPoint(0, 0)).y()
+            assert area.bottom() < video_top
+            # The stylesheet's padding and border: 16px and 10px plus 1px on each side.
+            text = toast.fontMetrics().boundingRect(
+                0, 0, area.width() - 34, 1000, Qt.TextFlag.TextWordWrap, _LONG_TOAST
+            )
+            assert text.height() <= area.height() - 22
+            assert text.width() <= area.width() - 34
+
+        check()
+        window.resize(width + 200, height)
+        check()
+        window.resize(width, height)
+        window.left_panel.setVisible(False)
+        check()
+    finally:
+        QApplication.setFont(original)
+
+
 # Keyboard, row menu, result count.
 
 ZAP_URLS = [f"http://streams.example/{name}" for name in ("a", "b", "c", "d")]

@@ -220,8 +220,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.splitter, stretch=1)
 
         self.notification = NotificationWidget(self)
-        # Keep toasts off the header and control bar (and off the native video surface).
-        self.notification.set_anchor(self.right_panel.now_playing_card)
+        # Top right over the menu bar and toolbar, clear of the guide and the video.
+        self.notification.set_header(self.toolbar)
         self.loading_overlay = LoadingOverlay(self.central_widget)
         self.loading_overlay.cancel_requested.connect(self._on_loading_cancel_requested)
         self._sync_loading_overlay_geometry()

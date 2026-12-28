@@ -58,6 +58,15 @@ def test_exiting_fullscreen_restores_layout_slot_and_size(qapp, hosted_player, e
     assert widget.geometry() == normal_geometry
 
 
+def test_fullscreen_keeps_the_theme_of_the_window(hosted_player):
+    host, _host_layout, widget = hosted_player
+    host.window().setStyleSheet("QLabel { color: white; }")
+
+    widget.toggle_fullscreen()
+
+    assert widget.fullscreen_window.styleSheet() == "QLabel { color: white; }"
+
+
 def test_repeated_fullscreen_round_trips_keep_the_slot(qapp, hosted_player):
     _host, host_layout, widget = hosted_player
     normal_geometry = widget.geometry()

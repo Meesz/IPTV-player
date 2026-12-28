@@ -6,8 +6,7 @@ from datetime import datetime, timedelta
 from itertools import pairwise
 
 import pytest
-from PyQt6.QtCore import QPoint, QRect
-from PyQt6.QtWidgets import QApplication, QPushButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QApplication, QPushButton, QWidget
 
 from core.models import Channel, Playlist, PlaylistReference, PlaylistSourceType, Program, XtreamCredentials
 from core.services.epg_service import EPGService
@@ -34,7 +33,6 @@ from ui.styles.icons import ICON_NAMES, make_icon
 from ui.styles.themes import Themes
 from ui.widgets.epg_widget import EPGWidget
 from ui.widgets.left_panel import LeftPanel
-from ui.widgets.notification import NotificationType, NotificationWidget
 from ui.widgets.right_panel import RightPanel
 from ui.windows.main_window import MainWindow
 
@@ -348,29 +346,6 @@ def test_right_panel_is_video_first_without_control_overlap(qapp, no_vlc, width,
         assert panel.volume_slider.maximumWidth() <= 160
     finally:
         panel.close()
-
-
-def test_toast_stays_inside_its_anchor_and_off_the_control_bar(qapp, no_vlc):
-    host = QWidget()
-    host.resize(700, 600)
-    panel = RightPanel()
-    layout = QVBoxLayout(host)
-    layout.addWidget(panel)
-    toast = NotificationWidget(host)
-    toast.set_anchor(panel.now_playing_card)
-    host.show()
-    qapp.processEvents()
-    try:
-        toast.show_message("Stream URL copied", NotificationType.SUCCESS, duration=5000)
-        qapp.processEvents()
-        anchor_rect = QRect(panel.now_playing_card.mapTo(host, QPoint(0, 0)), panel.now_playing_card.size())
-        control_rect = QRect(panel.control_bar.mapTo(host, QPoint(0, 0)), panel.control_bar.size())
-        assert toast.isVisible()
-        assert anchor_rect.contains(toast.geometry())
-        assert not toast.geometry().intersects(control_rect)
-    finally:
-        toast.timer.stop()
-        host.close()
 
 
 # Spec at the 70px row height: a ~400px viewport shows at least 5 full rows.
