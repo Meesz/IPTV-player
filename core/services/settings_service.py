@@ -5,7 +5,7 @@ from dataclasses import fields
 from typing import Any
 
 from core.errors import RepositoryError
-from core.models import PlaylistReference, PlaylistSourceType, Settings
+from core.models import PlaylistReference, PlaylistSourceType, Settings, encodable_text
 from infra.db.settings_repository import SettingsRepository
 
 logger = logging.getLogger(__name__)
@@ -25,7 +25,9 @@ class SettingsService:
         self._settings = Settings.defaults()
         self._stored: dict[str, object] = {}  # the database as last read or written
         self._pending: dict[str, str] = {}  # values the database does not have yet
-        self._unreadable = False
+        self._unread = False  # the database has not been read yet
+        self._read_failed = False  # at startup, so the UI began with defaults
+        self._changed: set[str] = set()
         self._load_settings()
 
     def reload(self) -> None:
@@ -35,7 +37,12 @@ class SettingsService:
         except RepositoryError:
             return
         # A saved value that changed was rewritten by someone else, so our unsaved one is stale.
-        self._pending = {key: value for key, value in self._pending.items() if stored.get(key) == self._stored.get(key)}
+        # Without an earlier read there is nothing to compare with.
+        if not self._unread:
+            self._pending = {
+                key: value for key, value in self._pending.items() if stored.get(key) == self._stored.get(key)
+            }
+        self._unread = False
         self._stored = stored
         self._settings = self._parse(stored | self._pending, self._settings)
 
@@ -43,14 +50,16 @@ class SettingsService:
         try:
             self._stored = self.repository.get_all()
         except RepositoryError:
-            self._unreadable = True
+            self._unread = self._read_failed = True
             return
         self._settings = self._parse(self._stored, self._settings)
 
         # Backward compatibility migration: keep both legacy and new keys in sync.
         for key, legacy in _LEGACY_KEYS.items():
-            value = self._stored.get(key)
-            if isinstance(value, str) and self._stored.get(legacy) != value:
+            value, old = self._stored.get(key), self._stored.get(legacy)
+            if not value and isinstance(old, str) and old:
+                self._pending[key] = old
+            elif isinstance(value, str) and old != value:
                 self._pending[legacy] = value
         with contextlib.suppress(RepositoryError):
             self._flush()
@@ -62,8 +71,8 @@ class SettingsService:
         values: dict[str, object] = {}
         for field in fields(Settings):
             raw = stored.get(field.name)
-            if raw is None and field.name in _LEGACY_KEYS:
-                raw = stored.get(_LEGACY_KEYS[field.name])
+            if not raw and field.name in _LEGACY_KEYS:  # startup seeds the current key empty
+                raw = stored.get(_LEGACY_KEYS[field.name]) or raw
             if raw is None:
                 continue
             try:
@@ -105,12 +114,18 @@ class SettingsService:
     def save_setting(self, key: str, value: Any) -> None:
         self.save_settings({key: value})
 
-    def save_settings(self, values: Mapping[str, Any]) -> None:
+    def save_settings(self, values: Mapping[str, Any], *, displayed: bool = False) -> None:
         """Keep the values, then write everything unsaved in one transaction.
 
-        Raises ``RepositoryError`` when the write fails; the values stay in
-        memory and go out with the next save.
+        ``displayed`` marks values copied from the UI rather than changed by the
+        user; after a failed startup read the UI only holds guesses, so they are
+        dropped. Raises ``RepositoryError`` when the write fails; the values stay
+        in memory and go out with the next save.
         """
+        if self._unread:
+            self.reload()
+        if displayed and self._read_failed:
+            values = {}
         for key, value in values.items():
             self._remember(key, value)
         self._flush()
@@ -124,6 +139,16 @@ class SettingsService:
 
     def _remember(self, key: str, value: Any) -> None:
         text = self._serialize_value(key, value)
+        # The UI started with defaults and echoes them back; only a change away from one is real.
+        if (
+            self._read_failed
+            and not key.startswith("last_")
+            and key not in self._changed
+            and hasattr(Settings, key)
+            and text == self._serialize_value(key, getattr(Settings.defaults(), key))
+        ):
+            return
+        self._changed.add(key)
         rows = {key: text}
         updates: dict[str, Any] = {key: value}
         if key == "last_playlist_path":
@@ -141,24 +166,14 @@ class SettingsService:
             rows = {"epg_url": text, "last_epg_url": text}
             updates = {"last_epg_url": text}
         self._settings = self._settings.with_updates(**updates)
-
-        # Never having read the database, a default is a guess that could replace good saved data.
-        if (
-            self._unreadable
-            and not key.startswith("last_")
-            and key not in self._stored
-            and key not in self._pending
-            and hasattr(Settings, key)
-            and text == self._serialize_value(key, getattr(Settings.defaults(), key))
-        ):
-            return
         self._pending.update(rows)
 
     @staticmethod
     def _serialize_value(key: str, value: Any) -> str:
         if key == "splitter_sizes" and isinstance(value, (tuple, list)):
             return ",".join(str(part) for part in value)
-        return str(value)
+        # One value SQLite cannot encode would fail the whole batch, on every retry.
+        return encodable_text(str(value))
 
     @property
     def settings(self) -> Settings:

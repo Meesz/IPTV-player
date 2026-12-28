@@ -23,7 +23,8 @@ _EXTINF_RE = re.compile(
     re.IGNORECASE,
 )
 # Values may be double-quoted, single-quoted, or bare (e.g. ``tvg-id=foo``, ``group-title=Kid's``).
-_ATTRIBUTE_RE = re.compile(r'(\w[\w-]*)=(?:"([^"]*)"|\'([^\']*)\'|([^\s,"\'][^\s,"]*))')
+# A key is only tried where its run of word characters starts, so a long run is scanned once.
+_ATTRIBUTE_RE = re.compile(r'(?<![\w-])-*(\w[\w-]*)=(?:"([^"]*)"|\'([^\']*)\'|([^\s,"\'][^\s,"]*))')
 _SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 # Only HLS playlists carry these; they describe one stream, not a channel list.
 _HLS_TAGS = ("#EXT-X-TARGETDURATION", "#EXT-X-STREAM-INF")
@@ -175,6 +176,8 @@ class M3UParser:
     ) -> bool:
         """Add the channels to ``playlist``; return True if this is an HLS stream instead."""
         entry: dict[str, str] | None = None
+        # A stray HLS tag in a channel list (concatenated files) must not collapse it into one stream.
+        hls_tag = has_attributes = has_absolute_url = False
         for index in range(start, len(lines)):
             if cancel_callback is not None and (index - start) % _CANCEL_CHECK_LINES == 0 and cancel_callback():
                 raise CancelledError("Playlist parsing cancelled")
@@ -184,9 +187,11 @@ class M3UParser:
 
             if value.startswith("#EXTINF"):
                 entry = M3UParser._read_extinf(value, warnings)
+                has_attributes = has_attributes or bool(entry and entry["attributes"])
             elif value.startswith("#"):
                 if value.startswith(_HLS_TAGS):
-                    return True
+                    # HLS has these ahead of its first segment, so after real channels it is noise.
+                    hls_tag = hls_tag or not has_absolute_url
                 if entry is not None:
                     M3UParser._read_directive(value, entry)
             elif entry is None:
@@ -200,8 +205,9 @@ class M3UParser:
                 )
             else:
                 M3UParser._add_channel(playlist, entry, value, resolve, warnings)
+                has_absolute_url = has_absolute_url or bool(_SCHEME_RE.match(value))
                 entry = None
-        return False
+        return hls_tag and not has_attributes
 
     @staticmethod
     def _read_extinf(value: str, warnings: list[ParseWarning]) -> dict[str, str] | None:
@@ -221,6 +227,7 @@ class M3UParser:
             "epg_id": attrs.get("tvg-id", ""),
             "channel_number": attrs.get("tvg-chno", ""),
             "time_shift": attrs.get("tvg-shift", ""),
+            "attributes": "yes" if attrs else "",
         }
 
     @staticmethod
@@ -249,7 +256,7 @@ class M3UParser:
             entry["http-user-agent"] = user_agent
         if referrer := options.get("referer") or options.get("referrer"):
             entry["http-referrer"] = referrer
-        return url
+        return url.strip()
 
     @staticmethod
     def _add_channel(
@@ -274,18 +281,18 @@ class M3UParser:
             )
             if entry["channel_number"]:
                 channel.channel_number = M3UParser._parse_int_field(
-                    entry["channel_number"], field_name="tvg-chno", warnings=warnings, context=channel.name
+                    entry["channel_number"], field_name="tvg-chno", warnings=warnings, context=channel.name[:80]
                 )
             if entry["time_shift"]:
                 channel.time_shift = M3UParser._parse_int_field(
-                    entry["time_shift"], field_name="tvg-shift", warnings=warnings, context=channel.name
+                    entry["time_shift"], field_name="tvg-shift", warnings=warnings, context=channel.name[:80]
                 )
             playlist.add_channel(channel)
         except Exception as exc:
             warnings.append(
                 ParseWarning(
                     code="invalid_channel_entry",
-                    message=f"Skipped invalid playlist entry: {exc}",
+                    message=f"Skipped invalid playlist entry: {str(exc)[:200]}",
                     context=entry["name"][:80],
                 )
             )
@@ -336,7 +343,7 @@ class M3UParser:
                 ParseWarning(
                     code="invalid_numeric_attribute",
                     message=f"Ignored invalid {field_name} value",
-                    context=f"{context}: {value}",
+                    context=f"{context}: {value[:40]}",
                 )
             )
             return 0

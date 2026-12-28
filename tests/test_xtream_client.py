@@ -7,10 +7,14 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 import requests
 from _http import FakeResponse, json_response
+from urllib3.exceptions import ReadTimeoutError
 
 from core.errors import NetworkError, ParsingError, ValidationError
 from core.models import PlaylistReference, PlaylistSourceType, XtreamCredentials
 from core.services.playlist_service import PlaylistService
+from infra.db.favorites_repository import FavoritesRepository
+from infra.db.history_repository import HistoryRepository
+from infra.db.sqlite_connection import SQLiteConnection
 from infra.providers.xtream_client import XtreamClient
 
 _AUTH = {"user_info": {"auth": 1, "status": "Active"}}
@@ -160,6 +164,8 @@ def test_lists_delivered_as_objects_are_accepted(monkeypatch):
         None,
         False,
         {"error": "x"},
+        _AUTH,  # a login object where the category list belongs
+        {"error": {"code": 1, "message": "no"}},
         FakeResponse(b"<html></html>"),
         FakeResponse(status_code=500, error=requests.exceptions.HTTPError("500")),
     ],
@@ -246,6 +252,64 @@ def test_html_page_instead_of_json_is_named(monkeypatch):
 )
 def test_server_url_input_is_normalised(value, expected):
     assert XtreamCredentials.normalize_server_url(value) == expected
+
+
+class _ReadTimesOut(FakeResponse):
+    def iter_content(self, chunk_size: int = 1):
+        yield b"["
+        raise requests.ConnectionError(ReadTimeoutError(None, "/", "Read timed out."))  # type: ignore[arg-type]
+
+
+def test_timeout_inside_a_body_is_a_timeout_and_tries_no_https(monkeypatch):
+    urls: list[str] = []
+
+    def get(_session, url, **_kwargs):
+        urls.append(url)
+        return _ReadTimesOut()
+
+    monkeypatch.setattr(requests.Session, "get", get)
+
+    with pytest.raises(NetworkError, match="timed out"):
+        XtreamClient().validate_credentials(_credentials("http://provider.example"))
+
+    assert [urlparse(url).scheme for url in urls] == ["http"]
+
+
+@pytest.mark.parametrize(
+    "first_failure",
+    [requests.exceptions.SSLError("bad certificate"), requests.ConnectionError("refused")],
+    ids=["after-redirect", "after-refused-http"],
+)
+def test_certificate_failure_on_https_says_the_secure_connection_failed(monkeypatch, first_failure):
+    def get(_session, url, **_kwargs):
+        if url.startswith("http://"):
+            raise first_failure
+        raise requests.exceptions.SSLError("certificate verify failed")
+
+    monkeypatch.setattr(requests.Session, "get", get)
+
+    with pytest.raises(NetworkError, match=r"secure \(HTTPS\) connection"):
+        XtreamClient().validate_credentials(_credentials("http://provider.example"))
+
+
+@pytest.mark.parametrize("location", ["http://[bad", "ftp://files.example/x", "http://:80/"])
+def test_redirect_to_an_unusable_address_is_blamed_on_the_server(redirecting_server, location):
+    server = redirecting_server(location)
+
+    with pytest.raises(NetworkError, match="redirected to an unsupported address"):
+        XtreamClient().validate_credentials(_credentials(server))
+
+
+def test_unencodable_provider_text_can_still_be_saved(monkeypatch, tmp_path):
+    _serve(monkeypatch, categories=[{"category_id": "1", "category_name": "News \ud800"}],
+           streams=[{**_STREAM, "name": "A \udfff", "stream_id": "1\ud800"}])  # fmt: skip
+    db = SQLiteConnection(db_path=tmp_path / "db.sqlite")
+
+    channel = _load().channels[0]
+    FavoritesRepository(db).add_favorite(channel)
+    HistoryRepository(db).record_channel(channel, channel.playlist_path, 1)
+
+    assert (channel.name, channel.group) == ("A ?", "News ?")
 
 
 def test_credentials_passed_to_fetch_are_the_ones_used(monkeypatch):

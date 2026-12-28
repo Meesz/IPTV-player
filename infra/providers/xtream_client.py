@@ -16,9 +16,9 @@ from requests import Response
 from requests.exceptions import ConnectionError, HTTPError, RequestException, SSLError, Timeout
 
 from core import limits
-from core.bounded_download import USER_AGENT, read_bounded
+from core.bounded_download import USER_AGENT, failed_while_redirecting, is_timeout, read_bounded
 from core.errors import DownloadLimitError, NetworkError, ParsingError, ValidationError
-from core.models import Channel, ParseWarning, XtreamCredentials
+from core.models import Channel, ParseWarning, XtreamCredentials, encodable_text
 from core.redaction import redact_text, redact_url
 
 logger = logging.getLogger(__name__)
@@ -36,6 +36,10 @@ class XtreamAuth:
 
 class _ConnectionFailed(NetworkError):
     """The server could not be reached, so another attempt is worthwhile."""
+
+
+class _SecureConnectionFailed(_ConnectionFailed):
+    """The server was reached but the TLS connection could not be made."""
 
 
 class XtreamClient:
@@ -82,8 +86,12 @@ class XtreamClient:
             secure = replace(effective, server_url=self._force_https(effective.server_url))
             try:
                 payload = self._request_json(secure, {}, cancel_callback)
-            except _ConnectionFailed:
+            except _ConnectionFailed as retry_exc:
                 logger.warning("Xtream HTTPS retry also failed for %s", secure.redacted_summary())
+                # A bad certificate says more than "could not connect", whichever attempt met it.
+                for failure in (retry_exc, exc):
+                    if isinstance(failure, _SecureConnectionFailed):
+                        raise NetworkError(str(failure)) from failure
                 raise NetworkError(
                     "Could not connect to the Xtream source over HTTP or HTTPS. "
                     "Check the server URL and your network connection."
@@ -106,21 +114,22 @@ class XtreamClient:
         )
         payload = self._request_json(credentials, {"action": "get_live_categories"}, cancel_callback)
         items = self._as_items(payload)
-        if items is None:
-            logger.warning(
-                "Xtream categories payload had unexpected type for %s: %s",
-                credentials.normalized().redacted_summary(),
-                type(payload).__name__,
-            )
-            raise ParsingError("Xtream categories response was invalid")
         categories: dict[str, str] = {}
-        for item in items:
+        for item in items or []:
             if not isinstance(item, dict):
                 continue
             category_id = self._text(item.get("category_id"))
             category_name = self._text(item.get("category_name"))
             if category_id and category_name:
                 categories[category_id] = category_name
+        # A login object also has dict values, so entries without one category are not a category list.
+        if items is None or (items and not categories):
+            logger.warning(
+                "Xtream categories payload had unexpected content for %s: %s",
+                credentials.normalized().redacted_summary(),
+                type(payload).__name__,
+            )
+            raise ParsingError("Xtream categories response was invalid")
         logger.debug(
             "Fetched %s Xtream live categories for %s",
             len(categories),
@@ -283,12 +292,7 @@ class XtreamClient:
             )
             raise
         except Timeout as exc:
-            logger.warning(
-                "Xtream %s request timed out for %s",
-                action,
-                credentials.redacted_summary(),
-            )
-            raise NetworkError("Xtream request timed out. The provider did not answer; try again later.") from exc
+            raise self._timed_out(action, credentials) from exc
         except HTTPError as exc:
             logger.warning(
                 "Xtream %s request returned HTTP error for %s: %s",
@@ -299,6 +303,8 @@ class XtreamClient:
             status = getattr(exc.response, "status_code", None)
             raise NetworkError(self._http_error_message(status)) from exc
         except ConnectionError as exc:  # includes SSLError
+            if is_timeout(exc):
+                raise self._timed_out(action, credentials) from exc
             logger.warning(
                 "Xtream %s request failed for %s: %s",
                 action,
@@ -306,13 +312,20 @@ class XtreamClient:
                 redact_text(str(exc)),
             )
             if isinstance(exc, SSLError):
-                raise _ConnectionFailed(
+                raise _SecureConnectionFailed(
                     "The secure (HTTPS) connection to the Xtream source failed. Check the server URL."
                 ) from exc
             raise _ConnectionFailed(
                 "Could not connect to the Xtream source. Check the server URL and your network connection."
             ) from exc
-        except RequestException as exc:
+        except (RequestException, ValueError) as exc:
+            if isinstance(exc, ValueError) and failed_while_redirecting(exc):
+                logger.warning("Xtream %s request was redirected to an unusable address", action)
+                raise NetworkError(
+                    "The server redirected to an unsupported address. Try again later or ask your provider."
+                ) from None
+            if not isinstance(exc, RequestException):
+                raise
             logger.warning(
                 "Xtream %s request failed for %s: %s",
                 action,
@@ -320,6 +333,11 @@ class XtreamClient:
                 redact_text(str(exc)),
             )
             raise NetworkError("The request to the Xtream source failed. Check the server URL.") from exc
+
+    @staticmethod
+    def _timed_out(action: str, credentials: XtreamCredentials) -> NetworkError:
+        logger.warning("Xtream %s request timed out for %s", action, credentials.redacted_summary())
+        return NetworkError("Xtream request timed out. The provider did not answer; try again later.")
 
     @staticmethod
     def _build_api_url(credentials: XtreamCredentials, params: dict[str, str]) -> str:
@@ -417,7 +435,7 @@ class XtreamClient:
 
     @staticmethod
     def _text(value: Any) -> str:
-        return "" if value is None else str(value).strip()
+        return "" if value is None else encodable_text(str(value).strip())
 
     @staticmethod
     def _as_items(payload: Any) -> list[Any] | None:

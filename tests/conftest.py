@@ -5,6 +5,8 @@ PyQt6 is imported lazily inside the fixture so Qt-free test files stay Qt-free.
 
 import os
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -22,6 +24,33 @@ def isolated_home(tmp_path, monkeypatch):
 def no_retry_backoff_sleep(monkeypatch):
     """Download retries back off; never actually wait in tests."""
     monkeypatch.setattr("core.bounded_download._sleep", lambda _seconds: None)
+
+
+@pytest.fixture
+def redirecting_server():
+    """``serve(location)`` starts a loopback server redirecting every GET there; returns its URL."""
+    servers: list[ThreadingHTTPServer] = []
+
+    def serve(location: str) -> str:
+        class Redirect(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+        servers.append(server)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{server.server_port}"
+
+    yield serve
+    for server in servers:
+        server.shutdown()
+        server.server_close()
 
 
 @pytest.fixture(autouse=True)

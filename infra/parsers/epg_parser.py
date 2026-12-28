@@ -35,6 +35,10 @@ class _DamagedGuide(ValueError):
     """The XML or compressed stream broke off; programmes read before that point are good."""
 
 
+class _PastRange(ValueError):
+    """A date beyond the supported range; as a stop time it means "no end"."""
+
+
 class _XmlStream:
     """Skips whitespace and BOMs ahead of the XML declaration and rejects HTML pages."""
 
@@ -80,6 +84,7 @@ _DATE_14_RE = re.compile(r"^(\d{14})(?:\s*([+-]\d{4}|[+-]\d{2}:\d{2}|Z))?")
 _DATE_12_RE = re.compile(r"^(\d{12})(?:\s*([+-]\d{4}|[+-]\d{2}:\d{2}|Z))?")
 # Keyed by the offset in minutes, which is bounded (only valid |offset| < 24h are stored).
 _TZ_CACHE: dict[int, timezone] = {}
+_LAST_MOMENT = datetime(9998, 12, 31, 23, 59, 59, tzinfo=UTC)
 
 
 class EPGParser:
@@ -94,11 +99,15 @@ class EPGParser:
         if not match:
             match = _DATE_12_RE.match(normalized)
             if not match:
-                raise ValueError(f"Unsupported date format: {date_str}")
+                raise ValueError(f"Unsupported date format: {date_str[:40]}")
 
         base = match.group(1)
         tz = match.group(2)
         dt = EPGParser._naive_datetime(base)
+        # Near year 1 or 9999 an offset or a local-time conversion overflows.
+        if not 1900 <= dt.year < 9999:
+            error = _PastRange if dt.year >= 9999 else ValueError
+            raise error(f"Date out of range: {base}")
 
         if not tz or tz == "Z":
             return dt.replace(tzinfo=UTC)
@@ -111,6 +120,13 @@ class EPGParser:
             tzinfo = timezone(timedelta(minutes=offset))  # raises ValueError for |offset| >= 24h
             _TZ_CACHE[offset] = tzinfo
         return dt.replace(tzinfo=tzinfo).astimezone(UTC)
+
+    @staticmethod
+    def _parse_stop(stop: str) -> datetime:
+        try:
+            return EPGParser.parse_date(stop)
+        except _PastRange:
+            return _LAST_MOMENT  # guides write a year 9999 stop for "no end"
 
     @staticmethod
     def _naive_datetime(base: str) -> datetime:
@@ -186,10 +202,10 @@ class EPGParser:
                 try:
                     start_time = EPGParser.parse_date(program.get("start", ""))
                     stop = program.get("stop", "").strip()
-                    end_time = EPGParser.parse_date(stop) if stop else start_time + _DEFAULT_DURATION
+                    end_time = EPGParser._parse_stop(stop) if stop else start_time + _DEFAULT_DURATION
                 except (ValueError, OverflowError) as exc:
                     if not invalid_dates:
-                        first_invalid = (channel_id, str(exc))
+                        first_invalid = (channel_id[:80], str(exc)[:120])
                     invalid_dates += 1
                     continue
 

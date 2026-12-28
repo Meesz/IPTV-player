@@ -10,7 +10,8 @@ from infra.playback.vlc_backend import VLCBackend
 logger = logging.getLogger(__name__)
 
 # Playback errors may echo the stream URL, and Xtream URLs carry the password in the path.
-_URL_RE = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+", re.IGNORECASE)
+# The lookbehind tries each run of scheme characters once, however long it is.
+_URL_RE = re.compile(r"(?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*://\S+", re.IGNORECASE)
 
 # Header values come from an untrusted playlist.
 _UNSAFE_OPTION_CHARS = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")

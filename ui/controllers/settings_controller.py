@@ -26,9 +26,9 @@ class SettingsController(QObject):
         val = self.service.get_setting(key)
         return val if val is not None else default
 
-    def save_settings(self, settings: dict[str, object]) -> None:
+    def save_settings(self, settings: dict[str, object], *, displayed: bool = False) -> None:
         try:
-            self.service.save_settings(settings)
+            self.service.save_settings(settings, displayed=displayed)
         except RepositoryError as exc:
             logger.warning("Settings not saved yet, will retry: %s", exc)
             if not self._failure_reported:

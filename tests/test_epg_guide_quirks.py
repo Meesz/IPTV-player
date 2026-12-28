@@ -106,7 +106,7 @@ def test_invalid_programmes_give_one_log_line_and_one_warning(tmp_path, caplog):
 
 @pytest.mark.parametrize(
     ("start", "stop"),
-    [(_at(14), "99991231235959 -0500"), ("00010101000000 +0100", _at(14)), ("99991231235959 +0000", "")],
+    [(_at(14), "00010101000000 +0000"), ("00010101000000 +0100", _at(14)), ("99991231235959 +0000", "")],
 )
 def test_extreme_dates_skip_only_that_programme(tmp_path, start, stop):
     parsed, warnings = EPGParser.parse_with_warnings(

@@ -17,7 +17,8 @@ _task_pools: weakref.WeakSet[QThreadPool] = weakref.WeakSet()
 def create_task_pool() -> QThreadPool:
     """A small private pool, so stuck downloads of one kind cannot starve other work."""
     pool = QThreadPool()
-    pool.setMaxThreadCount(2)
+    # A cancelled load keeps its thread until its server answers or times out; leave room for the next.
+    pool.setMaxThreadCount(4)
     _task_pools.add(pool)
     return pool
 

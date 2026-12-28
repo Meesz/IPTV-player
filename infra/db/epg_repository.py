@@ -47,7 +47,8 @@ class EPGRepository:
             for program in programs
         )
         # A table of its own per save, so overlapping saves cannot mix rows.
-        staging = f"{EPG_STAGING_PREFIX}{uuid.uuid4().hex}"
+        # The creation time tells a later startup whether the table can still be in use.
+        staging = f"{EPG_STAGING_PREFIX}{int(time.time())}_{uuid.uuid4().hex}"
         # OR REPLACE: a repeated (channel_id, start_time) keeps the later row.
         insert = f"""
             INSERT OR REPLACE INTO {staging}
@@ -123,7 +124,7 @@ class EPGRepository:
 
     def clear(self) -> None:
         try:
-            with self.db.get_connection() as conn:
+            with self.db.transaction() as conn:
                 conn.execute("DELETE FROM epg_data")
         except Exception as exc:
             logger.error("Failed to clear EPG data: %s", exc)
@@ -159,7 +160,7 @@ class EPGRepository:
             return None
         except Exception as exc:
             logger.error(
-                "Failed to get current program for channel %s: %s",
+                "Failed to get current program for channel %.80s: %s",
                 channel_id,
                 exc,
             )
@@ -201,7 +202,7 @@ class EPGRepository:
                 ]
         except Exception as exc:
             logger.error(
-                "Failed to get upcoming programs for channel %s: %s",
+                "Failed to get upcoming programs for channel %.80s: %s",
                 channel_id,
                 exc,
             )

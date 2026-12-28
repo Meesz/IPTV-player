@@ -8,6 +8,7 @@ import tempfile
 import pytest
 import requests
 from _http import FakeResponse
+from urllib3.exceptions import ReadTimeoutError
 
 from core import limits
 from core.bounded_download import USER_AGENT, read_bounded
@@ -164,6 +165,24 @@ def _install_sequence(monkeypatch, responses):
 
     monkeypatch.setattr("core.bounded_download.requests.get", fake_get)
     return calls
+
+
+def test_read_timeout_inside_a_body_is_reported_as_a_timeout(monkeypatch, temp_dir):
+    class _Stalls(FakeResponse):
+        def iter_content(self, chunk_size: int = 1):
+            yield b"#EXTM3U\n"
+            raise requests.ConnectionError(ReadTimeoutError(None, "/", "Read timed out."))  # type: ignore[arg-type]
+
+    _install_playlist_get(monkeypatch, _Stalls(b""))
+
+    with pytest.raises(NetworkError, match="Timed out while downloading playlist"):
+        _playlist_service().load_playlist(PLAYLIST_URL, is_url=True)
+
+
+@pytest.mark.parametrize("location", ["http://[bad", "ftp://files.example/x", "http://:80/"])
+def test_redirect_to_an_unusable_address_is_blamed_on_the_server(redirecting_server, location):
+    with pytest.raises(NetworkError, match="redirected to an unsupported address"):
+        _playlist_service().load_playlist(redirecting_server(location), is_url=True)
 
 
 def test_playlist_404_is_not_retried(monkeypatch):

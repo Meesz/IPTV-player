@@ -20,10 +20,13 @@ from datetime import UTC, datetime
 import pytest
 
 from core.errors import ParsingError, RepositoryError
-from core.models import EPGChannel, Program, Settings
+from core.models import Channel, EPGChannel, PlaylistReference, Program, Settings
 from core.services.epg_service import EPGService
 from core.services.settings_service import SettingsService
 from infra.db.epg_repository import EPGRepository
+from infra.db.favorites_repository import FavoritesRepository
+from infra.db.history_repository import HistoryRepository
+from infra.db.playlist_repository import PlaylistRepository
 from infra.db.settings_repository import SettingsRepository
 from infra.db.sqlite_connection import SQLiteConnection
 from ui.controllers.settings_controller import SettingsController
@@ -505,3 +508,135 @@ def test_reload_keeps_unsaved_values_except_those_rewritten_elsewhere(tmp_path):
     service.save_setting("search_text", "x")
     assert repository.get_setting("volume") == "20"
     assert repository.get_setting("last_channel_url") == "http://host.example/rebound"
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda db: HistoryRepository(db).record_channel(Channel("c", "http://h/1"), "p", 1),
+        lambda db: FavoritesRepository(db).add_favorite(Channel("c", "http://h/1")),
+        lambda db: FavoritesRepository(db).remove_favorite(Channel("c", "http://h/1")),
+        lambda db: PlaylistRepository(db).upsert_playlist(PlaylistReference("n", "/tmp/x.m3u")),
+        lambda db: PlaylistRepository(db).update_playlist_metadata(
+            "file::/tmp/x.m3u", channel_count=1, last_loaded_at="now", last_status="ready"
+        ),
+    ],
+    ids=["history", "add_favorite", "remove_favorite", "upsert", "metadata"],
+)
+def test_saved_data_writes_go_before_the_next_step_of_a_guide_save(tmp_path, write):
+    db = SQLiteConnection(db_path=tmp_path / "epg.sqlite")
+    writer = threading.Thread(target=write, args=(db,))
+
+    with db.get_connection() as conn, db.bulk_step(conn):
+        writer.start()
+        deadline = time.monotonic() + 2
+        while not db._write_turns._waiting and time.monotonic() < deadline:
+            time.sleep(0.001)
+        queued = db._write_turns._waiting
+    writer.join()
+
+    assert queued == 1
+
+
+def _unreadable_service(repository, monkeypatch) -> SettingsService:
+    def unreadable():
+        raise RepositoryError("unreadable")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(repository, "get_all", unreadable)
+        return SettingsService(repository)
+
+
+def test_reload_after_a_failed_first_read_keeps_unsaved_values(tmp_path, monkeypatch):
+    db, repository = _settings_parts(tmp_path)
+    repository.save_settings({"volume": "70", "last_channel_url": "http://host.example/saved"})
+
+    def unreadable():
+        raise RepositoryError("unreadable")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(repository, "get_all", unreadable)
+        service = SettingsService(repository)
+        _fail_writes(db)
+        with pytest.raises(RepositoryError):
+            service.save_settings({"volume": 20, "last_channel_url": "http://host.example/played"})
+    _allow_writes(db)
+
+    service.reload()
+    service.save_setting("search_text", "x")
+
+    assert repository.get_setting("volume") == "20"
+    assert repository.get_setting("last_channel_url") == "http://host.example/played"
+
+
+def test_values_merely_displayed_after_a_failed_read_never_replace_saved_ones(tmp_path, monkeypatch):
+    _db, repository = _settings_parts(tmp_path)
+    saved = {"theme": "light", "search_text": "news", "play_on_single_click": "True"}
+    repository.save_settings(saved)
+    service = _unreadable_service(repository, monkeypatch)
+
+    # The first write reads the database again; the defaults the UI echoes still stay out.
+    service.save_settings({"theme": "dark", "search_text": "", "volume": 40})
+    service.save_setting("play_on_single_click", False)
+
+    assert {key: repository.get_setting(key) for key in saved} == saved
+    assert service.settings.theme == "light"
+    assert repository.get_setting("volume") == "40"
+    service.save_setting("volume", 100)  # a real change back to the default
+    assert repository.get_setting("volume") == "100"
+
+
+def test_unencodable_text_does_not_block_other_settings(tmp_path):
+    _db, repository = _settings_parts(tmp_path)
+    service = SettingsService(repository)
+
+    service.save_settings({"last_channel_group": "News \ud800", "volume": 30})
+
+    assert repository.get_setting("volume") == "30"
+    assert repository.get_setting("last_channel_group") == "News ?"
+
+
+def test_only_old_staging_tables_are_removed_at_startup(tmp_path):
+    db = SQLiteConnection(db_path=tmp_path / "epg.sqlite")
+    recent = f"epg_staging_{int(time.time())}_{'a' * 32}"
+    old = f"epg_staging_{int(time.time()) - 2 * 86_400}_{'b' * 32}"
+    with db.get_connection() as conn:
+        for name in (recent, old):
+            conn.execute(f"CREATE TABLE {name} (channel_id TEXT)")
+
+    restarted = SQLiteConnection(db_path=db.db_path)
+
+    assert _staging_tables(restarted) == [recent]
+
+
+def test_a_second_instance_leaves_a_running_guide_save_alone(tmp_path, monkeypatch):
+    db, repository = _saved_guide(tmp_path, monkeypatch)
+
+    started: list[SQLiteConnection] = []
+
+    def start_second_instance() -> bool:
+        if not started:  # once: the last check runs while the save holds the write lock
+            started.append(SQLiteConnection(db_path=db.db_path))
+        return False
+
+    repository.save_all(_guide("New", "a", "b", "c"), cancel_callback=start_second_instance)
+
+    assert _titles(db, "a", "b", "c") == ["New"] * 3
+
+
+@pytest.mark.parametrize(
+    ("current", "legacy", "field", "value"),
+    [
+        ("last_epg_url", "epg_url", "last_epg_url", "http://guide.example/g.xml"),
+        ("last_epg_path", "last_epg_file", "last_epg_path", "/guides/g.xml"),
+    ],
+)
+def test_legacy_guide_setting_is_used_when_the_current_one_is_empty(tmp_path, current, legacy, field, value):
+    _db, repository = _settings_parts(tmp_path)  # startup seeds both keys empty
+    repository.save_setting(legacy, value)
+
+    service = SettingsService(repository)
+
+    assert getattr(service.settings, field) == value
+    assert repository.get_setting(legacy) == value
+    assert repository.get_setting(current) == value

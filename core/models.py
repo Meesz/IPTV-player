@@ -268,6 +268,8 @@ class Playlist:
     epg_url: str = ""  # guide URL advertised by the playlist header
     # The reference that was loaded, when the load changed its identity (HTTP upgraded to HTTPS).
     replaced_reference: PlaylistReference | None = None
+    # The reference that worked, when saved data could not be moved to it and the old one is kept.
+    unmerged_reference: PlaylistReference | None = None
 
     # Internal indexes for faster lookups
     _categories: dict[str, list[Channel]] = field(default_factory=dict)
@@ -321,6 +323,11 @@ class Program:
     end_time: datetime
     description: str = ""
     category: str = ""
+
+
+def encodable_text(value: str) -> str:
+    """``value`` with lone surrogates (possible in provider JSON) replaced, so it can be stored."""
+    return value if value.isascii() else value.encode("utf-8", "replace").decode("utf-8")
 
 
 def normalize_guide_id(value: str) -> str:

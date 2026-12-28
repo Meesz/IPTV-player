@@ -6,7 +6,7 @@ from pathlib import Path
 
 from core import limits
 from core.bounded_download import Download, download, is_http_url, temporary_download
-from core.errors import NetworkError, ParsingError, ValidationError
+from core.errors import NetworkError, ParsingError, RepositoryError, ValidationError
 from core.models import Channel, ChannelQuery, ParseWarning, Playlist, PlaylistReference, PlaylistSourceType
 from core.redaction import redact_identity, redact_text, redact_url
 from infra.db.playlist_repository import PlaylistRepository
@@ -115,7 +115,22 @@ class PlaylistService:
         """After a successful Xtream load, bring saved data up to the address and password that worked."""
         reference = playlist.source_reference
         if reference is not None and reference.source_type == PlaylistSourceType.XTREAM:
-            self.rebind_source(playlist.replaced_reference or reference, reference)
+            try:
+                self.rebind_source(playlist.replaced_reference or reference, reference)
+            except RepositoryError:
+                self._keep_previous_identity(playlist)
+                raise
+
+    def _keep_previous_identity(self, playlist: Playlist) -> None:
+        """Nothing was moved, so stay on the entry that holds the saved data; the next load tries again."""
+        previous = playlist.replaced_reference
+        if previous is None:
+            return
+        playlist.unmerged_reference = playlist.source_reference
+        playlist.source_reference = previous
+        playlist.replaced_reference = None
+        playlist.source_path = previous.source_identity
+        self._apply_source_path(playlist)
 
     def get_saved_playlists(self) -> list[PlaylistReference]:
         return self.repository.get_playlists()

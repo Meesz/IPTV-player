@@ -173,6 +173,7 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.playlist_controller.playlist_loaded.connect(self._on_playlist_loaded)
         self.playlist_controller.error_occurred.connect(self._on_playlist_error)
+        self.playlist_controller.save_failed.connect(self._on_save_error)
         self.playlist_controller.loading_started.connect(self._on_playlist_loading_started)
         self.playlist_controller.loading_progress.connect(self._on_playlist_loading_progress)
         self.playlist_controller.loading_cancelled.connect(self._on_playlist_loading_cancelled)
@@ -424,7 +425,8 @@ class MainWindow(QMainWindow):
         self.settings_controller.reload()
         if reference.source_type == PlaylistSourceType.XTREAM and self._pending_channel_url:
             previous = playlist.replaced_reference or reference
-            rebind = stream_url_rebinder(previous.normalized_xtream(), reference.normalized_xtream())
+            current = playlist.unmerged_reference or reference
+            rebind = stream_url_rebinder(previous.normalized_xtream(), current.normalized_xtream())
             self._pending_channel_url = rebind(self._pending_channel_url)
         self.settings_controller.save_active_playlist(reference)
 
@@ -543,7 +545,7 @@ class MainWindow(QMainWindow):
 
         if channel.playlist_path and channel.playlist_path != self._active_playlist_path:
             reference = self.playlist_controller.get_saved_playlist_by_identity(channel.playlist_path)
-            logger.info("Channel %r belongs to another source; switching playlists first", channel.name)
+            logger.info("Channel %.80r belongs to another source; switching playlists first", channel.name)
             self._clear_pending_channel()
             if reference is None:
                 self.show_notification("The source for this channel is no longer available.", NotificationType.WARNING)
@@ -559,7 +561,7 @@ class MainWindow(QMainWindow):
 
     def _play_channel(self, channel: Channel) -> None:
         # Never log channel.url: Xtream stream URLs carry the password in the path.
-        logger.info("Playing channel %r (group %r, epg id %r)", channel.name, channel.group, channel.epg_id)
+        logger.info("Playing channel %.80r (group %.80r, epg id %.80r)", channel.name, channel.group, channel.epg_id)
         self._current_channel = channel
         self.left_panel.highlight_channel(channel)
         self._start_player(channel)
@@ -925,7 +927,7 @@ class MainWindow(QMainWindow):
         self._run_close_step("stop player", self.right_panel.player_widget.shutdown)
         self._run_close_step("cancel playlist load", self.playlist_controller.cancel_loading)
         self._run_close_step("cancel guide load", self.epg_controller.cancel_loading)
-        self._run_close_step("save settings", lambda: self.settings_controller.save_settings(settings))
+        self._run_close_step("save settings", lambda: self.settings_controller.save_settings(settings, displayed=True))
         # BackgroundTask.run only emits signals, so waiting here cannot deadlock on the GUI thread.
         self._run_close_step("wait for background work", lambda: wait_for_background_tasks(_SHUTDOWN_WAIT_MS))
         super().closeEvent(event)

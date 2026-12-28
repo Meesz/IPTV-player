@@ -32,7 +32,7 @@ from infra.parsers.epg_parser import EPGParser
 from infra.parsers.m3u_parser import M3UParser
 from infra.playback.vlc_backend import VLCBackend
 from infra.providers.xtream_client import XtreamClient
-from ui.controllers.background_tasks import BackgroundTask
+from ui.controllers.background_tasks import BackgroundTask, create_task_pool
 from ui.controllers.epg_controller import EPGController
 from ui.controllers.favorites_controller import FavoritesController
 from ui.controllers.history_controller import HistoryController
@@ -217,7 +217,7 @@ def test_close_with_failing_settings_save_still_cancels_and_closes(qapp, tmp_pat
     playlists.load_playlist("http://example.com/list.m3u", is_url=True)
     guides.load_epg_url("http://example.com/guide.xml")
 
-    def failing_save(_values):
+    def failing_save(_values, **_kwargs):
         raise RuntimeError("database is locked")
 
     monkeypatch.setattr(settings, "save_settings", failing_save)
@@ -236,8 +236,34 @@ def test_playlist_and_guide_loads_use_separate_pools(qapp, tmp_path):
     guides = EPGController(EPGService(EPGRepository(connection)))
 
     assert playlists._thread_pool is not guides._thread_pool
-    assert playlists._thread_pool.maxThreadCount() == 2
-    assert guides._thread_pool.maxThreadCount() == 2
+    assert playlists._thread_pool.maxThreadCount() == 4
+    assert guides._thread_pool.maxThreadCount() == 4
+
+
+def test_loads_stuck_on_dead_servers_do_not_hold_up_the_next_one(qapp):
+    release, ran = threading.Event(), threading.Event()
+    pool = create_task_pool()
+    for task_id in range(3):
+        pool.start(BackgroundTask(task_id, lambda progress_callback: release.wait(5)))
+    pool.start(BackgroundTask(3, lambda progress_callback: ran.set()))
+
+    started = ran.wait(2)
+    release.set()
+    pool.waitForDone(5000)
+
+    assert started
+
+
+def test_unhandled_error_dialog_and_traceback_hide_secrets(qapp, hook, capsys):
+    handle, dialogs = hook
+    try:
+        raise ValueError("no answer from http://h/player_api.php?username=a&password=S3cret")
+    except ValueError as exc:
+        handle(ValueError, exc, exc.__traceback__)
+
+    stderr = capsys.readouterr().err
+    assert "ValueError: no answer" in stderr and "Traceback" in stderr
+    assert "S3cret" not in stderr + dialogs[0]
 
 
 class _TricklingGuide(http.server.BaseHTTPRequestHandler):

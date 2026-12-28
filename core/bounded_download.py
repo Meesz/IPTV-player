@@ -6,6 +6,7 @@ import logging
 import os
 import tempfile
 import time
+import traceback
 from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
@@ -18,6 +19,7 @@ from urllib.parse import urlparse
 import requests
 from requests.exceptions import ConnectionError as RequestConnectionError
 from requests.exceptions import HTTPError, RequestException, SSLError, Timeout, TooManyRedirects
+from urllib3.exceptions import ReadTimeoutError
 
 from core.errors import DownloadLimitError, NetworkError, ValidationError
 from core.limits import DOWNLOAD_CHUNK_BYTES
@@ -132,10 +134,17 @@ def download(
             with path.open("wb") as sink:  # reopened per attempt, dropping a partial body
                 read(sink)
             return Download(b"", final_url)
-        except RequestException as exc:
+        except (RequestException, ValueError) as exc:
             if isinstance(exc, ValueError):  # requests' InvalidURL and friends
-                raise ValidationError(invalid) from None
-            timed_out = isinstance(exc, Timeout)
+                if failed_while_redirecting(exc):
+                    raise NetworkError(
+                        f"Failed to download {what}: {source}. The server redirected to an unsupported address. "
+                        "Try again later or ask your provider."
+                    ) from None
+                if isinstance(exc, RequestException):
+                    raise ValidationError(invalid) from None
+                raise
+            timed_out = is_timeout(exc)
             status = getattr(exc.response, "status_code", None) if isinstance(exc, HTTPError) else None
             reason = _failure_reason(exc, status)
             logger.warning(
@@ -161,11 +170,23 @@ def download(
     raise NetworkError(f"Failed to download {what}: {source} ({reason}). {advice}") from None
 
 
+def is_timeout(exc: BaseException) -> bool:
+    """A read timeout in the middle of a body arrives as ``ConnectionError(ReadTimeoutError)``."""
+    if isinstance(exc, Timeout):
+        return True
+    return isinstance(exc, RequestConnectionError) and any(isinstance(arg, ReadTimeoutError) for arg in exc.args)
+
+
+def failed_while_redirecting(exc: BaseException) -> bool:
+    """requests reports an unusable redirect target as if it were the address asked for."""
+    return any(frame.f_code.co_name == "resolve_redirects" for frame, _line in traceback.walk_tb(exc.__traceback__))
+
+
 def _failure_reason(exc: RequestException, status: int | None) -> str:
     if status is not None:
         phrase = next((item.phrase for item in HTTPStatus if item == status), "")
         return f"HTTP {status} {phrase}".rstrip()
-    if isinstance(exc, Timeout):
+    if is_timeout(exc):
         return "the server did not answer in time"
     if isinstance(exc, SSLError):
         return "the secure connection failed"

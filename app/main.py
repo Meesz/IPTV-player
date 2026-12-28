@@ -1,6 +1,7 @@
 import logging
 import os
 import sys
+import traceback
 from collections.abc import MutableMapping
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -10,7 +11,7 @@ from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from core.bounded_download import remove_temporary_downloads
-from core.redaction import RedactingFormatter
+from core.redaction import RedactingFormatter, redact_text
 from core.services.epg_service import EPGService
 from core.services.favorites_service import FavoritesService
 from core.services.history_service import HistoryService
@@ -119,7 +120,6 @@ def _can_show_dialog() -> bool:
 
 
 def _install_exception_hook() -> None:
-    default_hook = sys.excepthook
     dialog_open = False
 
     def _handle_exception(exc_type, exc_value, exc_traceback) -> None:
@@ -134,11 +134,13 @@ def _install_exception_hook() -> None:
             try:
                 _show_critical_dialog(
                     "Application Error",
-                    f"Simple IPTV Player hit an unexpected error.\n\n{exc_value}",
+                    f"Simple IPTV Player hit an unexpected error.\n\n{redact_text(str(exc_value))}",
                 )
             finally:
                 dialog_open = False
-        default_hook(exc_type, exc_value, exc_traceback)
+        # In place of the default hook, which would print stream and login URLs as they are.
+        if sys.stderr is not None:
+            sys.stderr.write(redact_text("".join(traceback.format_exception(exc_type, exc_value, exc_traceback))))
 
     sys.excepthook = _handle_exception
 

@@ -5,6 +5,7 @@ favourite toggle, close -> UI state persisted and restart restore (docs/archive/
 """
 
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import pytest
 from PyQt6.QtCore import QEvent
 
 from app import main as app_main
+from core.errors import RepositoryError
 from core.models import Channel, Playlist, PlaylistReference, PlaylistSourceType, Program, XtreamCredentials
 from core.services.epg_service import EPGService
 from core.services.settings_service import SettingsService
@@ -22,6 +24,8 @@ from infra.db.playlist_repository import PlaylistRepository
 from infra.db.settings_repository import SettingsRepository
 from infra.db.sqlite_connection import SQLiteConnection
 from infra.playback.vlc_backend import VLCBackend
+from infra.providers.xtream_client import XtreamAuth, XtreamClient
+from ui.controllers.epg_controller import EPGController
 from ui.widgets.player_widget import PlayerWidget
 from ui.windows.main_window import MainWindow
 
@@ -237,6 +241,86 @@ def test_guide_cached_before_restart_is_not_reported_as_missing(make_window, db_
     assert window.right_panel.epg_widget.status_label.text().startswith(title)
 
 
+def test_window_that_could_not_read_settings_overwrites_nothing_on_close(qapp, make_window, db_path, monkeypatch):
+    saved = {
+        "theme": "light",
+        "window_width": "1500",
+        "window_height": "900",
+        "splitter_sizes": "500,900",
+        "search_text": "news",
+        "selected_category": "Sports",
+        "active_tab_index": "1",
+        "left_panel_visible": "False",
+        "is_muted": "True",
+    }
+    SettingsRepository(SQLiteConnection(db_path=db_path)).save_settings(saved)
+
+    def unreadable(_repository):
+        raise RepositoryError("unreadable")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(SettingsRepository, "get_all", unreadable)
+        window = make_window(db_path)
+    window.show()
+    window.resize(1100, 800)
+    window.settings_controller.reload()
+    window.right_panel.volume_slider.setValue(40)
+    window.close()
+
+    repository = SettingsRepository(SQLiteConnection(db_path=db_path))
+    assert {key: repository.get_setting(key) for key in saved} == saved
+    assert repository.get_setting("volume") == "40"
+
+
+def test_failed_rebind_after_https_upgrade_keeps_the_old_entry_and_retries(
+    qapp, make_window, db_path, played_urls, monkeypatch
+):
+    old = PlaylistReference(
+        name="Provider",
+        source_type=PlaylistSourceType.XTREAM,
+        xtream=XtreamCredentials("http://host.example", "ann", "pw"),
+    )
+    db = SQLiteConnection(db_path=db_path)
+    PlaylistRepository(db).upsert_playlist(old)
+    # No saved restart target, so the window starts no load of its own.
+    SettingsRepository(db).save_settings({"last_channel_url": "http://host.example/live/ann/pw/2.ts"})
+
+    def authenticate(_client, credentials, **_kwargs):
+        return XtreamAuth(replace(credentials.normalized(), server_url="https://host.example"), {})
+
+    def answer(_client, _credentials, params, _cancel=None):
+        if params["action"] == "get_live_categories":
+            return []
+        return [{"stream_id": number, "name": f"Channel {number}"} for number in (1, 2)]
+
+    def refuse(*_args):
+        raise RepositoryError("not moved")
+
+    monkeypatch.setattr(XtreamClient, "validate_credentials", authenticate)
+    monkeypatch.setattr(XtreamClient, "_request_json", answer)
+    monkeypatch.setattr(EPGController, "load_epg_xtream", lambda *_args: True)
+    monkeypatch.setattr(MainWindow, "show_notification", lambda *_args, **_kwargs: None)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(PlaylistRepository, "rebind_source", refuse)
+        window = make_window(db_path)
+        window.playlist_controller.load_playlist(old)
+        _wait_for_render(qapp, window)
+        _pump_until(qapp, lambda: played_urls)
+
+    assert played_urls == ["https://host.example/live/ann/pw/2.ts"]
+    assert window._current_channel.playlist_path == old.source_identity
+    assert [item.source_identity for item in PlaylistRepository(db).get_playlists()] == [old.source_identity]
+    assert _reload_settings(db_path).settings.last_playlist_identity == old.source_identity
+
+    window.playlist_controller.load_playlist(old)
+    _pump_until(qapp, lambda: not window._playlist_render_active)
+
+    new_identity = "xtream::https://host.example::ann::ts"
+    assert [item.source_identity for item in PlaylistRepository(db).get_playlists()] == [new_identity]
+    assert _reload_settings(db_path).settings.last_playlist_identity == new_identity
+
+
 def test_closing_window_persists_ui_state(qapp, loaded_window, db_path):
     window = loaded_window
     window.left_panel.category_combo.setCurrentText("Sports")
@@ -279,10 +363,10 @@ def test_closing_window_reads_settings_before_shutdown_and_saves_after(loaded_wi
         calls.append("read")
         return real_snapshot()
 
-    def spy_save(values):
+    def spy_save(values, **kwargs):
         calls.append("save")
         assert "is_muted" in values
-        return real_save(values)
+        return real_save(values, **kwargs)
 
     monkeypatch.setattr(loaded_window, "_settings_snapshot", spy_snapshot)
     monkeypatch.setattr(loaded_window.settings_controller, "save_settings", spy_save)

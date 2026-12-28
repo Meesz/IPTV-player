@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 class PlaylistController(QObject):
     playlist_loaded = pyqtSignal(Playlist)
     error_occurred = pyqtSignal(str)
+    save_failed = pyqtSignal(str)
     loading_started = pyqtSignal()
     loading_progress = pyqtSignal(str)
     loading_cancelled = pyqtSignal()
@@ -163,7 +164,7 @@ class PlaylistController(QObject):
         try:
             return self.service.validate_playlist_reference(reference), ""
         except (ValidationError, RepositoryError, OSError, ValueError) as exc:
-            logger.warning("Playlist reference %r failed validation: %s", reference.name, exc)
+            logger.warning("Playlist reference %.80r failed validation: %s", reference.name, exc)
             return None, str(exc)
 
     def test_playlist_reference(
@@ -217,7 +218,8 @@ class PlaylistController(QObject):
                 self.service.rebind_loaded_source(playlist)
             except Exception as exc:
                 logger.error("Could not update the saved data of the loaded source: %s", type(exc).__name__)
-                self.error_occurred.emit(str(exc))
+                # Not error_occurred: the load itself succeeded and must carry on.
+                self.save_failed.emit(str(exc))
             self.playlist_loaded.emit(playlist)
 
     def _on_task_failed(self, task_id: int, message: str) -> None:

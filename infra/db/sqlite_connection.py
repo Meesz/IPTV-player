@@ -2,6 +2,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -34,6 +35,8 @@ _CREATE_PLAYLISTS_INDEX_SQL = "CREATE UNIQUE INDEX ux_playlists_source_identity 
 
 # A guide save fills one of these and renames it to epg_data when it is complete.
 EPG_STAGING_PREFIX = "epg_staging_"
+# A save takes seconds; a younger table may belong to another running instance.
+_STAGING_MAX_AGE_SECONDS = 3600
 # The primary key is the only index the lookups need, and it travels with a renamed table.
 EPG_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS {table} (
@@ -253,6 +256,9 @@ class SQLiteConnection:
         try:
             query = "SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB ?"
             for row in conn.execute(query, (f"{EPG_STAGING_PREFIX}*",)).fetchall():
+                created, stamped, _ = row["name"].removeprefix(EPG_STAGING_PREFIX).partition("_")
+                if stamped and created.isdecimal() and time.time() - int(created) < _STAGING_MAX_AGE_SECONDS:
+                    continue
                 conn.execute(f'DROP TABLE "{row["name"]}"')
         except sqlite3.Error as exc:
             logger.warning("Could not remove an unfinished guide save: %s", exc)

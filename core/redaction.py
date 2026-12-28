@@ -6,7 +6,8 @@ from urllib.parse import urlparse
 
 # The short names need a non-letter before them so that e.g. "monkey=" is left alone.
 _QUERY_SECRET_RE = re.compile(r"(?i)(password|passwd|pass|pwd|token|api_?key|(?<![a-z])(?:auth|key))=[^&\s]+")
-_USERINFO_SECRET_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^/\s:@]*:)[^@/\s]+(@)")
+# Anchored on "://": matching the scheme too would rescan long dotted text from every word.
+_USERINFO_SECRET_RE = re.compile(r"(://[^/\s:@]*:)[^@/\s]+(@)")
 # Xtream stream and playlist URLs carry the username and password as path segments.
 _XTREAM_PATH_RE = re.compile(r"(?i)(/(?:live|movie|series|playlist)/)[^/\s]+/[^/\s]+/")
 # urllib3 logs each request line at DEBUG, redirect targets included; the path may hold credentials.

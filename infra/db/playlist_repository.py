@@ -118,7 +118,7 @@ class PlaylistRepository:
 
     def upsert_playlist(self, playlist: PlaylistReference) -> None:
         try:
-            with self.db.get_connection() as conn:
+            with self.db.transaction() as conn:
                 conn.execute(
                     """
                     INSERT INTO playlists (
@@ -211,7 +211,7 @@ class PlaylistRepository:
         last_error: str = "",
     ) -> None:
         try:
-            with self.db.get_connection() as conn:
+            with self.db.transaction() as conn:
                 conn.execute(
                     """
                     UPDATE playlists

@@ -20,7 +20,7 @@ class HistoryController(QObject):
         try:
             self.service.record_channel(channel, playlist_path)
         except Exception:
-            logger.exception("Failed to record %r in watch history", channel.name)
+            logger.exception("Failed to record %.80r in watch history", channel.name)
             self.error_occurred.emit(
                 "Could not save this channel to your watch history. Playback is not affected; "
                 "check free disk space if this continues."

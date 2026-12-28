@@ -15,7 +15,7 @@ class HistoryRepository:
 
     def record_channel(self, channel: Channel, playlist_path: str, played_at: int) -> None:
         try:
-            with self.db.get_connection() as conn:
+            with self.db.transaction() as conn:
                 conn.execute(
                     """
                     INSERT INTO recent_channels
@@ -51,7 +51,7 @@ class HistoryRepository:
                     (MAX_HISTORY_ENTRIES,),
                 )
         except Exception as exc:
-            logger.error("Failed to record channel history %s: %s", channel.name, exc)
+            logger.error("Failed to record channel history %.80s: %s", channel.name, exc)
             raise RepositoryError("Failed to record recent channel") from exc
 
     def get_recent_channels(self, limit: int = 12) -> list[Channel]:
