@@ -377,6 +377,22 @@ def test_fullscreen_forwards_mute_and_space_to_the_main_window(hosted):
     assert player.is_fullscreen
 
 
+def test_fullscreen_forwards_the_zapping_and_volume_keys(hosted):
+    window, player = hosted
+    _playing(player)
+    player.toggle_fullscreen()
+    keys = [Qt.Key.Key_PageUp, Qt.Key.Key_PageDown, Qt.Key.Key_Backspace]
+
+    for key in keys:
+        _press(player.fullscreen_window, key)
+    for key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+        QApplication.sendEvent(
+            player.fullscreen_window, QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.ControlModifier)
+        )
+
+    assert window.keys == [*keys, Qt.Key.Key_Up, Qt.Key.Key_Down]
+
+
 def test_fullscreen_hides_the_idle_cursor_until_the_mouse_moves(hosted):
     _window, player = hosted
     _playing(player)

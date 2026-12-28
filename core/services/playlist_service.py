@@ -1,5 +1,7 @@
 import logging
 import os
+import re
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import CancelledError
 from pathlib import Path
@@ -23,6 +25,27 @@ from infra.parsers.m3u_parser import M3UParser
 from infra.providers.xtream_client import XtreamClient
 
 logger = logging.getLogger(__name__)
+
+# What separates a word from a number ("RTL 4", "RTL-4"). Two numbers stay apart: "2 4" is not "24".
+_LETTER_DIGIT_GAP = re.compile(r"(?<=[^\W\d_])[\s._-]+(?=\d)|(?<=\d)[\s._-]+(?=[^\W\d_])")
+
+
+def _fold(text: str) -> str:
+    """``text`` as search compares it: without accents, case, or a gap between a word and its number."""
+    if not text.isascii():
+        text = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    return _LETTER_DIGIT_GAP.sub("", text.casefold())
+
+
+def _index_for_search(playlist: Playlist) -> dict[int, str]:
+    if not playlist.search_texts:
+        groups: dict[str, str] = {}
+        for channel in playlist.channels:
+            group = groups.get(channel.group)
+            if group is None:
+                group = groups[channel.group] = _fold(channel.group or "Uncategorized")
+            playlist.search_texts[id(channel)] = f"{_fold(channel.name)}\n{group}"
+    return playlist.search_texts
 
 
 class PlaylistService:
@@ -85,6 +108,7 @@ class PlaylistService:
         playlist.source_path = final_reference.source_identity
         playlist.name = final_reference.display_label()
         self._apply_source_path(playlist)
+        _index_for_search(playlist)  # here, off the GUI thread, so the first keystroke is quick
         if update_current:
             self._current_playlist = playlist
         logger.info(
@@ -157,21 +181,19 @@ class PlaylistService:
 
     def query_channels(self, playlist: Playlist, query: ChannelQuery) -> list[Channel]:
         selected_category = query.category or ALL_CATEGORIES
-        search_text = query.text.strip().lower()
+        words = [word for word in map(_fold, query.text.split()) if word]
 
         if selected_category == ALL_CATEGORIES:
             channels = list(playlist.channels)
         else:
             channels = list(playlist.get_channels_by_category(category_group(selected_category)))
 
-        if search_text:
+        if words:
             if not query.current_category_only:
                 channels = list(playlist.channels)
-            channels = [
-                channel
-                for channel in channels
-                if search_text in channel.name.lower() or search_text in channel.group.lower()
-            ]
+            texts = _index_for_search(playlist)
+            for word in words:  # every word, in any order, in the name or the group
+                channels = [channel for channel in channels if word in texts[id(channel)]]
 
         return self._sort_channels(channels, query.sort_mode, query.favorite_keys)
 

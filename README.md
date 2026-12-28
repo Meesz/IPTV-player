@@ -62,7 +62,7 @@ python -m app.main
 
 **Add a program guide (EPG).** Paste an XMLTV URL into the header's "XMLTV guide URL" field and click **Load guide**, or use EPG > **Load from File...**. EPG > **Refresh Last Source** (`Ctrl+R`) reloads the last guide. Parsed guide data is cached in the database, so it is still shown after a restart; manual file/URL guides are only re-downloaded when you load or refresh them. For an Xtream source with no manual guide, the provider's guide loads automatically after the playlist loads, and is downloaded again on a later playlist load once the cached copy is older than 12 hours; leaving the URL field empty and clicking **Load guide** switches back to it. A status chip shows when the guide was last updated.
 
-**Browse.** The library has **Channels**, **Favorites**, and **Recent** tabs (Recent holds the last 12 channels). Pick a category from the searchable **Category** picker (or "All"), type in "Search channels or groups" (`Ctrl+L` focuses it), and sort A-Z, Z-A, by Group, or Favorites First. "Search within category" is on by default; turn it off to search all channels.
+**Browse.** The library has **Channels**, **Favorites**, and **Recent** tabs (Recent holds the last 12 channels). Pick a category from the searchable **Category** picker (or "All"), type in "Search channels or groups" (`Ctrl+L` focuses it), and sort A-Z, Z-A, by Group, or Favorites First. "Search within category" is on by default; turn it off to search all channels. Every word must appear in the channel name or group, in any order; accents, case and a gap between a word and a number are ignored ("rtl4" finds "RTL 4 HD"), and channels without a group match "uncategorized". The number of matches is shown below the filters; when there are none, **Clear filters** resets the search and category.
 
 **Play.** Double-click a channel, or enable View > **Play on Single Click**. The player has play, stop, mute, volume, fullscreen, **Retry stream**, **Copy stream URL**, and **Channel info** buttons. Mark a favorite with the star **Favorite** button in the channel details panel. The View menu also toggles "Show Current Program in Lists" and "Show Library Panel".
 
@@ -74,13 +74,19 @@ python -m app.main
 | `Ctrl+R` | Refresh last EPG source |
 | `Ctrl+L` | Focus channel search |
 | `Ctrl+Q` | Quit |
-| `Space` | Play (or restart) the selected channel; there is no pause |
+| `Enter` | Play the selected row (Channels, Favorites, Recent) |
+| `Space` | Play (or restart) the current channel, or the highlighted row when nothing is playing; there is no pause |
 | `M` | Mute |
 | `F` | Fullscreen |
-| `Esc` | Exit fullscreen |
+| `PgUp` / `PgDn` | Play the previous / next channel of the open list (a focused list, picker or slider pages through itself instead) |
+| `Backspace` | Play the channel watched before this one |
+| `Ctrl+Up` / `Ctrl+Down`, mouse wheel over the video | Volume up / down (not while muted) |
+| `Down` (in search) | Move to the channel list |
+| `Esc` | Clear the search (in the search box), cancel a playlist load, or exit fullscreen |
+| `Menu` key or right-click on a channel | Play, add or remove favorite, copy stream URL; Recent also offers Clear history |
 | `Up` / `Down` / `PgUp` / `PgDn`, `Enter`, `Esc` | Navigate, confirm, and close the category and sort pickers |
 
-`Space`, `M`, and `F` are handled by the main window, so they only work when the focused widget does not consume the key. Text fields (channel search, category search, XMLTV URL) and the channel lists (which use Qt's default key handling, such as type-ahead search) can swallow them.
+The single-key shortcuts work wherever the focus is, including in the channel lists and in fullscreen (where `Esc` and `F` leave fullscreen). Text fields (channel search, category search, XMLTV URL), open pickers, menus and dialogs keep their keys, and `Space` on a focused button or checkbox presses it.
 
 ## Your data
 

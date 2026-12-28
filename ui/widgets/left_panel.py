@@ -31,6 +31,7 @@ SORT_OPTIONS = [
 ]
 
 _OPEN_MANAGER_LABEL = "Open Playlist Manager"
+_CLEAR_FILTERS_LABEL = "Clear filters"
 _EMPTY_CHANNELS_TITLE = "No channels match"
 _EMPTY_CHANNELS_DETAIL = "Adjust the category or search filters to broaden the results."
 _EMPTY_FAVORITES_TITLE = "No favorite channels"
@@ -88,6 +89,7 @@ class LeftPanel(QFrame):
     """Guide panel: channel/favorite/recent collections with search and filters."""
 
     manage_sources_requested = pyqtSignal()
+    clear_filters_requested = pyqtSignal()
 
     def __init__(self):
         super().__init__()
@@ -161,7 +163,16 @@ class LeftPanel(QFrame):
 
         self.search_current_group_checkbox = QCheckBox("Search within category")
         self.search_current_group_checkbox.setChecked(True)
-        layout.addWidget(self.search_current_group_checkbox)
+        # The count shares the checkbox's row, so showing or changing it moves nothing.
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(self.search_current_group_checkbox)
+        filter_row.addStretch(1)
+        self.count_label = QLabel()
+        self.count_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.count_label.setObjectName("state_detail")
+        self.count_label.setAccessibleName("Channel count")
+        filter_row.addWidget(self.count_label)
+        layout.addLayout(filter_row)
 
         layout.addWidget(
             self._wrap_collection(
@@ -188,13 +199,28 @@ class LeftPanel(QFrame):
 
         stacked = QStackedWidget()
         state = CollectionStateWidget(title, detail, action_label)
-        state.action_requested.connect(self.manage_sources_requested)
+        state.action_requested.connect(lambda: self._on_state_action(state))
         stacked.addWidget(widget)
         stacked.addWidget(state)
         layout.addWidget(stacked)
         self._collection_views[widget] = (stacked, state)
         stacked.setCurrentWidget(state)
         return container
+
+    def _on_state_action(self, state: CollectionStateWidget) -> None:
+        if state.action_button.text() == _CLEAR_FILTERS_LABEL:
+            self.clear_filters_requested.emit()
+        else:
+            self.manage_sources_requested.emit()
+
+    def _set_count(self, total: int | None) -> None:
+        text = "" if total is None else f"{total:,} channel{'' if total == 1 else 's'}"
+        self.count_label.setText(text)
+        self.count_label.setAccessibleName(text or "Channel count")
+
+    def current_list(self) -> ChannelListView:
+        """The list of the open tab."""
+        return (self.channel_list, self.favorites_list, self.recent_list)[self.tabs.currentIndex()]
 
     def focus_search(self) -> None:
         self.tabs.setCurrentIndex(0)
@@ -239,10 +265,14 @@ class LeftPanel(QFrame):
         favorites = favorites or set()
         current_programs = current_programs or {}
         total = len(channels)
+        self._set_count(total)
 
         if total == 0:
             self.channel_list.clear_channels()
-            self._set_collection_state(self.channel_list, empty_title, empty_detail)
+            filtered = self.search_bar.text().strip() or self.category_combo.currentIndex() > 0
+            self._set_collection_state(
+                self.channel_list, empty_title, empty_detail, _CLEAR_FILTERS_LABEL if filtered else ""
+            )
             if progress_callback:
                 progress_callback(0, 0)
             if completion_callback:
@@ -325,6 +355,8 @@ class LeftPanel(QFrame):
 
     def show_loading_state(self, target: str, title: str, detail: str, *, action_label: str = "") -> None:
         widget = self._widget_for_target(target)
+        if widget is self.channel_list:
+            self._set_count(None)
         self._set_collection_state(widget, title, detail, action_label)
 
     def set_sort_mode(self, mode: str) -> None:

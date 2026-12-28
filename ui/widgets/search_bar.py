@@ -22,5 +22,11 @@ class SearchBar(QLineEdit):
         self._search_timer.timeout.connect(lambda: self.search_changed.emit(self.text()))
         self.textChanged.connect(self._on_text_changed)
 
+    def flush(self) -> None:
+        """Run a search that is still waiting for the typing to stop."""
+        if self._search_timer.isActive():
+            self._search_timer.stop()
+            self.search_changed.emit(self.text())
+
     def _on_text_changed(self, _value: str) -> None:
         self._search_timer.start()

@@ -28,5 +28,14 @@ class HistoryController(QObject):
         else:
             self.changed.emit()
 
+    def clear(self) -> None:
+        try:
+            self.service.clear()
+        except Exception:
+            logger.exception("Failed to clear watch history")
+            self.error_occurred.emit("Could not clear your watch history. Try again in a moment.")
+        else:
+            self.changed.emit()
+
     def get_recent_channels(self, limit: int = 12) -> list[Channel]:
         return self.service.get_recent_channels(limit=limit)

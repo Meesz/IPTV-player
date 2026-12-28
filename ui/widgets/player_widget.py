@@ -29,6 +29,9 @@ _STALL_TIMEOUT_TICKS = 12
 _STABLE_TICKS = 10
 _AUDIO_SETTLE_TICKS = 3
 _CURSOR_HIDE_MS = 3000
+_WHEEL_STEP = 120  # angle delta of one wheel notch
+# Keys the fullscreen window hands to the main window.
+_FORWARDED_KEYS = (Qt.Key.Key_M, Qt.Key.Key_Space, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown, Qt.Key.Key_Backspace)
 
 
 def _mask_urls(text: str) -> str:
@@ -118,7 +121,8 @@ class FullscreenPlayerWindow(QWidget):
             self.exit_requested.emit()
             event.accept()
             return
-        if key in (Qt.Key.Key_M, Qt.Key.Key_Space):
+        volume_key = key in (Qt.Key.Key_Up, Qt.Key.Key_Down) and event.modifiers() & Qt.KeyboardModifier.ControlModifier
+        if volume_key or key in _FORWARDED_KEYS:
             self.key_forwarded.emit(event)
             event.accept()
             return
@@ -155,9 +159,11 @@ class PlayerWidget(QFrame):
     """
 
     playback_state_changed = pyqtSignal(str, str)
+    volume_step_requested = pyqtSignal(int)  # wheel notches over the video; up is positive
 
     def __init__(self):  # noqa: PLR0915  (Qt widget setup; pre-existing size)
         super().__init__()
+        self._wheel_delta = 0
         self.setObjectName("player_canvas")
         self.setMinimumSize(480, 270)
         self.page_stack = QStackedLayout(self)
@@ -639,6 +645,14 @@ class PlayerWidget(QFrame):
         if self.current_url and self.player:
             self._start()
 
+    def _on_wheel(self, delta: int) -> None:
+        # Touchpads send fractions of a notch; keep the remainder for the next event.
+        self._wheel_delta += delta
+        notches = int(self._wheel_delta / _WHEEL_STEP)
+        self._wheel_delta -= notches * _WHEEL_STEP
+        if notches:
+            self.volume_step_requested.emit(notches)
+
     def mouseDoubleClickEvent(self, event) -> None:
         if self.toggle_fullscreen():
             event.accept()
@@ -649,6 +663,10 @@ class PlayerWidget(QFrame):
         if self.is_fullscreen and event.type() == QEvent.Type.MouseMove:
             self.unsetCursor()
             self.cursor_timer.start()
+        if event.type() == QEvent.Type.Wheel and event.angleDelta().y():
+            self._on_wheel(event.angleDelta().y())
+            event.accept()
+            return True
         return super().eventFilter(watched, event)
 
     def _hide_cursor(self) -> None:
@@ -658,9 +676,9 @@ class PlayerWidget(QFrame):
     def _forward_key(self, event: QKeyEvent) -> None:
         """Hand a fullscreen key press to the window the player came from, which owns the actions."""
         target = self.normal_parent.window() if isinstance(self.normal_parent, QWidget) else None
-        if target is None or event.isAutoRepeat():
+        if target is None:
             return
-        copy = QKeyEvent(QEvent.Type.KeyPress, event.key(), event.modifiers(), event.text())
+        copy = QKeyEvent(QEvent.Type.KeyPress, event.key(), event.modifiers(), event.text(), event.isAutoRepeat())
         QApplication.sendEvent(target, copy)
 
     def _enter_fullscreen(self) -> None:

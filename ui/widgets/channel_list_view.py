@@ -16,7 +16,7 @@ from PyQt6.QtCore import (
     QTimer,
     pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtGui import QColor, QContextMenuEvent, QFont, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import QAbstractItemView, QListView, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QWidget
 
 from core.models import Channel, Program
@@ -441,6 +441,7 @@ class ChannelListView(QListView):
     channel_clicked = pyqtSignal(object)
     channel_activated = pyqtSignal(object)
     visible_channels_changed = pyqtSignal()
+    menu_requested = pyqtSignal(object, QPoint)  # the row's channel or None, and where to open
 
     def __init__(
         self,
@@ -524,7 +525,7 @@ class ChannelListView(QListView):
 
         It also stays at the same height on screen; ``keep_scroll`` keeps the scroll position instead.
         """
-        selected = self._selected_channel()
+        selected = self.highlighted_channel()
         top = self._on_screen_top(self.currentIndex()) if selected else None
         bar = self.verticalScrollBar()
         assert bar is not None  # QAbstractScrollArea always creates its scroll bars
@@ -551,7 +552,7 @@ class ChannelListView(QListView):
             bar.setValue(0)
         self._schedule_visible_channels_changed()
 
-    def _selected_channel(self) -> Channel | None:
+    def highlighted_channel(self) -> Channel | None:
         index = self.currentIndex()
         selection = self.selectionModel()
         if selection is None or not index.isValid() or not selection.isSelected(index):
@@ -585,13 +586,16 @@ class ChannelListView(QListView):
 
     def select_channel_key(self, channel_key: tuple[str, str] | None) -> None:
         """Select the channel's row, scrolling to it only when it is off screen."""
-        selected = self._selected_channel()
+        selected = self.highlighted_channel()
         if selected and selected.identity_key() == channel_key:
             row = self.currentIndex().row()
         else:
             row = self._model.row_for_channel_key(channel_key)
-        if row < 0:
-            return
+        if row >= 0:
+            self.select_row(row)
+
+    def select_row(self, row: int) -> None:
+        """Select the row, scrolling to it only when it is off screen."""
         self._set_current_row(row)
         index = self._model.index(row)
         if self._on_screen_top(index) is None:
@@ -630,6 +634,33 @@ class ChannelListView(QListView):
 
     def cancel_pending_updates(self) -> None:
         self._visible_channels_timer.stop()
+
+    def keyPressEvent(self, event) -> None:
+        # Qt's own Enter emits `activated`, which also fires on double click on some platforms.
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if not event.isAutoRepeat():
+                self._emit_channel_activated(self.currentIndex())
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event) -> None:
+        viewport = self.viewport()
+        assert viewport is not None  # item views always have a viewport
+        if event.reason() == QContextMenuEvent.Reason.Mouse:
+            index = self.indexAt(event.pos())
+            position = event.globalPos()
+        else:
+            index = self.currentIndex()
+            if index.isValid():
+                self.scrollTo(index)
+                position = viewport.mapToGlobal(self.visualRect(index).center())
+            else:
+                position = viewport.mapToGlobal(QPoint(8, 8))
+        if index.isValid():
+            self._set_current_row(index.row())
+        self.menu_requested.emit(self._model.channel_at(index.row()) if index.isValid() else None, position)
+        event.accept()
 
     def eventFilter(self, watched: QObject | None, event: QEvent | None) -> bool:
         assert event is not None  # Qt always supplies an event

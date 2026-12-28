@@ -293,6 +293,8 @@ class Playlist:
     _categories: dict[str, list[Channel]] = field(default_factory=dict)
     _categories_set: set[str] = field(default_factory=set)
     _url_index: dict[str, Channel] = field(default_factory=dict)
+    # Folded name and group per channel object, filled by the search; it goes when the playlist does.
+    search_texts: dict[int, str] = field(default_factory=dict, repr=False, compare=False)
 
     def __post_init__(self):
         self._rebuild_indexes()
@@ -313,8 +315,10 @@ class Playlist:
         self._categories_set.add(category)
 
         self._url_index[channel.url] = channel
+        self.search_texts.clear()
 
     def _rebuild_indexes(self) -> None:
+        self.search_texts.clear()
         self._categories.clear()
         self._categories_set.clear()
         self._url_index.clear()

@@ -168,3 +168,31 @@ def test_search_matches_group_case_insensitively():
     # Neither "bravo" nor "Alpha" has "news" in its name; only the group matches.
     assert [channel.name for channel in by_group] == ["Alpha", "bravo"]
     assert [channel.name for channel in by_name] == ["Charlie"]
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("rtl4", ["NL | RTL 4 HD", "RTL4"]),
+        ("rtl 4", ["NL | RTL 4 HD", "RTL4"]),
+        ("RTL-4", ["NL | RTL 4 HD", "RTL4"]),
+        ("hd  rtl", ["NL | RTL 4 HD"]),
+        ("dutch rtl", ["NL | RTL 4 HD"]),
+        ("tele foot", ["Télé Foot"]),
+        ("uncategorized tele", ["Télé Foot"]),
+        ("24", []),  # "2 4ever" is not "24": only a letter and a number are joined
+    ],
+)
+def test_search_matches_every_word_ignoring_accents_case_and_spacing(query, expected):
+    playlist = Playlist(
+        channels=[
+            Channel(name="NL | RTL 4 HD", url="http://e/1", group="Dutch"),
+            Channel(name="RTL4", url="http://e/2", group="Other"),
+            Channel(name="Télé Foot", url="http://e/3"),
+            Channel(name="2 4ever", url="http://e/4", group="Music"),
+        ]
+    )
+
+    results = PlaylistService(_NoRepository()).search_channels(query, playlist=playlist)
+
+    assert [channel.name for channel in results] == expected

@@ -3,19 +3,31 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 
-from PyQt6.QtCore import QByteArray, QRect, QSize, Qt, QTimer
+from PyQt6.QtCore import QByteArray, QEvent, QPoint, QRect, QSize, Qt, QTimer
+from PyQt6.QtGui import QAction
 from PyQt6.QtWidgets import (
+    QAbstractButton,
+    QAbstractScrollArea,
+    QAbstractSlider,
+    QAbstractSpinBox,
     QApplication,
+    QComboBox,
     QFileDialog,
     QLabel,
+    QLineEdit,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
+    QMenuBar,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QSplitter,
+    QTextEdit,
     QToolBar,
     QVBoxLayout,
     QWidget,
@@ -44,6 +56,7 @@ from ui.dialogs.playlist_manager_dialog import PlaylistManagerDialog
 from ui.styles.icons import make_icon
 from ui.styles.themes import Themes
 from ui.utils.plain_text import literal
+from ui.widgets.channel_list_view import ChannelListView
 from ui.widgets.left_panel import LeftPanel
 from ui.widgets.loading_overlay import LoadingOverlay
 from ui.widgets.menu_bar import MenuBar
@@ -60,6 +73,7 @@ _EPG_LOADED_AT_FORMAT = "%Y-%m-%d %H:%M"
 _NOW_NEXT_INTERVAL_MS = 30_000
 # How much of the window's top edge must be on a screen for it to be dragged back by hand.
 _REACHABLE_TITLE_WIDTH = 100
+_VOLUME_STEP = 5
 
 _NOTIFICATION_LOG_LEVELS = {
     NotificationType.WARNING: logging.WARNING,
@@ -109,6 +123,11 @@ class MainWindow(QMainWindow):
         # Set only when a load is started to play a channel; at startup the saved category wins.
         self._pending_channel_group = ""
         self._load: _Load | None = None
+        # Zapping: the last Page Up/Down target and the Recent order it walks through.
+        self._zap_key: tuple[str, str] | None = None
+        self._recent_walk: list[Channel] = []
+        self._last_played: Channel | None = None
+        self._previous_channel: Channel | None = None
 
         self._apply_settings_to_window()
         self._init_ui()
@@ -121,6 +140,9 @@ class MainWindow(QMainWindow):
         self._now_next_timer = QTimer(self)
         self._now_next_timer.timeout.connect(self._refresh_now_next)
         self._now_next_timer.start(_NOW_NEXT_INTERVAL_MS)
+        app = QApplication.instance()
+        assert app is not None  # a window cannot exist without one
+        app.installEventFilter(self)
         self.main_controller.start()
 
     def _apply_settings_to_window(self) -> None:
@@ -249,7 +271,6 @@ class MainWindow(QMainWindow):
         ):
             action.setAutoRepeat(False)
         self.menu_bar.playlist_manager_action.triggered.connect(self._open_playlist_manager)
-        self.left_panel.manage_sources_requested.connect(self._open_playlist_manager)
         self.menu_bar.load_epg_file_action.triggered.connect(self._load_epg_file)
         self.menu_bar.load_epg_url_button.clicked.connect(self._load_epg_url)
         self.menu_bar.refresh_epg_action.triggered.connect(self._refresh_epg)
@@ -282,6 +303,14 @@ class MainWindow(QMainWindow):
         self.right_panel.volume_slider.valueChanged.connect(self._on_volume_changed)
         self.right_panel.favorite_button.clicked.connect(self._on_toggle_favorite)
         self.right_panel.player_widget.playback_state_changed.connect(self.right_panel.set_playback_state)
+        self._connect_library_signals()
+
+    def _connect_library_signals(self) -> None:
+        self.left_panel.manage_sources_requested.connect(self._open_playlist_manager)
+        self.left_panel.clear_filters_requested.connect(self._clear_filters)
+        self.right_panel.player_widget.volume_step_requested.connect(self._step_volume)
+        for view in (self.left_panel.channel_list, self.left_panel.favorites_list, self.left_panel.recent_list):
+            view.menu_requested.connect(partial(self._show_channel_menu, view))
 
     def _apply_theme(self) -> None:
         self.setStyleSheet(Themes.get_dark_theme() if self._theme == "dark" else Themes.get_light_theme())
@@ -682,6 +711,11 @@ class MainWindow(QMainWindow):
         # Never log channel.url: Xtream stream URLs carry the password in the path.
         logger.info("Playing channel %.80r (group %.80r, epg id %.80r)", channel.name, channel.group, channel.epg_id)
         self._current_channel = channel
+        if self._last_played and self._last_played.identity_key() != channel.identity_key():
+            self._previous_channel = self._last_played
+        self._last_played = channel
+        if channel.identity_key() != self._zap_key:
+            self._zap_key, self._recent_walk = None, []
         self._start_player(channel)
         self._refresh_favorite_button()
         self.settings_controller.save_settings(
@@ -751,6 +785,14 @@ class MainWindow(QMainWindow):
         self.right_panel.set_favorite(is_favorite)
 
     def _on_play_button(self) -> None:
+        highlighted = self.left_panel.current_list().highlighted_channel()
+        if (
+            highlighted
+            and highlighted.identity_key() != self._current_channel_key()
+            and self.right_panel.player_widget.current_state in ("idle", "error")
+        ):
+            self._on_channel_selected(highlighted)
+            return
         if self._current_channel:
             self._start_player(self._current_channel)
             return
@@ -779,6 +821,9 @@ class MainWindow(QMainWindow):
         if not url:
             self.show_notification("No stream URL available", NotificationType.WARNING)
             return
+        self._copy_stream_url(url)
+
+    def _copy_stream_url(self, url: str) -> None:
         clipboard = QApplication.clipboard()
         assert clipboard is not None  # a running QApplication always has a clipboard
         clipboard.setText(url)
@@ -811,12 +856,49 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Channel Info", literal(message))
 
     def _on_toggle_favorite(self) -> None:
-        if not self._current_channel:
-            return
-        changed = self.favorites_controller.toggle(self._current_channel)
+        if self._current_channel:
+            self._toggle_favorite(self._current_channel)
+
+    def _toggle_favorite(self, channel: Channel) -> None:
+        changed = self.favorites_controller.toggle(channel)
         self._refresh_favorite_button()
         if changed:
             self.show_notification("Favorites updated", NotificationType.SUCCESS)
+
+    def _show_channel_menu(self, view: ChannelListView, channel: Channel | None, position: QPoint) -> None:
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+
+        def add(text: str, run: Callable[[], object]) -> None:
+            action = QAction(text, menu)
+            action.triggered.connect(lambda _checked=False: run())
+            menu.addAction(action)
+
+        if channel is not None:
+            add("Play", partial(self._on_channel_selected, channel))
+            favorite = self.favorites_controller.is_favorite(channel)
+            add("Remove from favorites" if favorite else "Add to favorites", partial(self._toggle_favorite, channel))
+            # Source identities start with their type, so this holds for removed sources too.
+            xtream = (channel.playlist_path or self._active_playlist_path).startswith("xtream::")
+            copy_text = "Copy stream URL (contains your login)" if xtream else "Copy stream URL"
+            add(copy_text, partial(self._copy_stream_url, channel.url))
+        if view is self.left_panel.recent_list:
+            menu.addSeparator()
+            add("Clear history", self._clear_history)
+        if not menu.isEmpty():
+            menu.popup(position)
+
+    def _clear_history(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Clear history",
+            "Remove every channel from your watch history? Favorites are not affected.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._recent_walk = []
+            self.history_controller.clear()
 
     def _on_sort_mode_changed(self, *_args) -> None:
         if self._load is not None:
@@ -829,6 +911,20 @@ class MainWindow(QMainWindow):
 
     def _on_search_text_changed(self, value: str) -> None:
         self.settings_controller.save_setting("search_text", value)
+
+    def _clear_filters(self) -> None:
+        combo = self.left_panel.category_combo
+        combo.blockSignals(True)
+        combo.setCurrentIndex(0)
+        combo.blockSignals(False)
+        self._on_category_changed(0)
+        search_bar = self.left_panel.search_bar
+        if search_bar.text():
+            search_bar.clear()
+            search_bar.flush()  # refreshes the list and saves the empty text
+        else:
+            self._refresh_channel_list()
+        search_bar.setFocus()  # the button that had it is gone
 
     def _on_search_scope_changed(self, checked: bool) -> None:
         if self._load is not None:
@@ -1026,25 +1122,124 @@ class MainWindow(QMainWindow):
         logger.log(_NOTIFICATION_LOG_LEVELS.get(type, logging.INFO), "Notification shown (%s): %s", type.name, message)
         self.notification.show_message(message, type, duration=duration)
 
-    def keyPressEvent(self, event) -> None:
-        shortcut = self._shortcut_for(event.key(), event.modifiers())
-        if shortcut is None:
-            super().keyPressEvent(event)
-            return
-        if self._load is None and not event.isAutoRepeat():
-            shortcut()
-        event.accept()
+    def eventFilter(self, watched, event) -> bool:
+        # Installed on the application, so a shortcut is decided before the focused widget can take the
+        # key. This is the only place that does so; fullscreen forwards its keys to this window.
+        if (
+            event.type() == QEvent.Type.KeyPress
+            and isinstance(watched, QWidget)
+            and watched.window() is self
+            and self._handle_key(watched, event)
+        ):
+            return True
+        return super().eventFilter(watched, event)
 
-    def _shortcut_for(self, key: int, mods: Qt.KeyboardModifier) -> Callable[[], object] | None:
-        if key == Qt.Key.Key_Space:
-            return self._on_play_button
-        if key == Qt.Key.Key_M and not mods:
-            return self._on_toggle_mute
-        if key == Qt.Key.Key_F and not mods:
-            return self._on_toggle_fullscreen
+    def _handle_key(self, receiver: QWidget, event) -> bool:
+        # A key the focused widget ignores travels on to its parents, so judge by the focused widget.
+        # In fullscreen the keys are forwarded here and whatever holds focus in this window is out of sight.
+        fullscreen = self.right_panel.player_widget.is_fullscreen
+        focused = receiver if fullscreen else self.focusWidget() or receiver
+        if isinstance(focused, QMenuBar) or QApplication.activeModalWidget() or QApplication.activePopupWidget():
+            return False
+        key = event.key()
+        shortcut = self._shortcut_for(focused, key, event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier)
+        if shortcut is None:
+            return False
+        # Only the volume keys repeat: a held zapping key must not start stream after stream.
+        repeats = key in (Qt.Key.Key_Up, Qt.Key.Key_Down)
+        if (self._load is None or key == Qt.Key.Key_Escape) and (repeats or not event.isAutoRepeat()):
+            shortcut()
+        return True
+
+    def _shortcut_for(  # noqa: PLR0911  (key dispatch)
+        self, focused: QWidget, key: int, mods: Qt.KeyboardModifier
+    ) -> Callable[[], object] | None:
+        search_bar = self.left_panel.search_bar
+        plain = mods == Qt.KeyboardModifier.NoModifier
+        if key == Qt.Key.Key_Escape and plain:
+            if self._load is not None:
+                return self._on_loading_cancel_requested
+            return search_bar.clear if focused is search_bar and search_bar.text() else None
         if key == Qt.Key.Key_L and mods == Qt.KeyboardModifier.ControlModifier:
             return self.left_panel.focus_search
+        if key == Qt.Key.Key_Down and plain and focused is search_bar:
+            return self._focus_channel_list
+        if isinstance(focused, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)):
+            return None
+        if mods == Qt.KeyboardModifier.ControlModifier:
+            steps = {Qt.Key.Key_Up: 1, Qt.Key.Key_Down: -1}.get(Qt.Key(key))
+            return partial(self._step_volume, steps) if steps else None
+        if not plain:
+            return None
+        if key in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+            # Lists, combo boxes and sliders page through their own content.
+            if isinstance(focused, (QAbstractScrollArea, QComboBox, QAbstractSlider)):
+                return None
+            return partial(self._step_channel, -1 if key == Qt.Key.Key_PageUp else 1)
+        if key == Qt.Key.Key_Space:
+            return None if isinstance(focused, QAbstractButton) else self._on_play_button
+        if key == Qt.Key.Key_M:
+            return self._on_toggle_mute
+        if key == Qt.Key.Key_F:
+            return self._on_toggle_fullscreen
+        if key == Qt.Key.Key_Backspace:
+            return self._play_previous_channel
         return None
+
+    def _focus_channel_list(self) -> None:
+        self.left_panel.search_bar.flush()
+        view = self.left_panel.channel_list
+        if view.channel_model.rowCount():
+            if view.highlighted_channel() is None:
+                view.select_row(0)
+            view.setFocus()
+
+    def _step_volume(self, steps: int) -> None:
+        slider = self.right_panel.volume_slider
+        if slider.isEnabled():  # disabled while muted and during a load
+            slider.setValue(slider.value() + steps * _VOLUME_STEP)
+
+    def _step_channel(self, delta: int) -> None:
+        """Play the next or previous channel of the open list; nothing happens past either end."""
+        view = self.left_panel.current_list()
+        highlighted = view.highlighted_channel()
+        key = highlighted.identity_key() if highlighted else None
+        # The last target stays the starting point even when it could not be played.
+        anchor = key if key and key == self._zap_key else self._current_channel_key()
+        if view is self.left_panel.recent_list:
+            # Playing moves a channel to the top of Recent, so keep the order zapping began with.
+            self._recent_walk = self._recent_walk or view.channel_model.channels()
+            channels = self._recent_walk
+            row = next((i for i, c in enumerate(channels) if c.identity_key() == anchor), -1)
+        else:
+            channels = view.channel_model.channels()
+            # The highlighted row itself when it is the starting point: an address can be listed twice.
+            on_it = key and key == anchor
+            row = view.currentIndex().row() if on_it else view.channel_model.row_for_channel_key(anchor)
+        if row >= 0:
+            row += delta
+        else:
+            row = view.currentIndex().row() if highlighted else 0
+        if not 0 <= row < len(channels):
+            return
+        channel = channels[row]
+        self._zap_key = channel.identity_key()
+        if view is self.left_panel.recent_list:
+            view.select_channel_key(self._zap_key)
+        else:
+            view.select_row(row)
+        self._on_channel_selected(channel)
+
+    def _play_previous_channel(self) -> None:
+        previous = self._previous_channel
+        if previous is None:  # nothing to go back to since the start: ask the history
+            current = self._current_channel_key()
+            recent = self.history_controller.get_recent_channels(limit=2)
+            previous = next((c for c in recent if c.identity_key() != current), None)
+        if previous is None:
+            self.show_notification("No previous channel yet. Play another channel first.", NotificationType.INFO)
+            return
+        self._on_channel_selected(previous)
 
     def closeEvent(self, event) -> None:
         self._now_next_timer.stop()

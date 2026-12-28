@@ -10,10 +10,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from PyQt6.QtCore import QEvent, Qt
-from PyQt6.QtGui import QKeyEvent
+from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
+from PyQt6.QtGui import QContextMenuEvent, QKeyEvent, QWheelEvent
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QLabel, QMessageBox, QPushButton, QWidget
+from PyQt6.QtWidgets import QApplication, QLabel, QMenu, QMessageBox, QPushButton, QWidget
 
 from app import main as app_main
 from core.errors import RepositoryError
@@ -874,7 +874,7 @@ def test_collapsed_splitter_sizes_are_never_saved(qapp, loaded_window, db_path):
 
 
 def _press(window: MainWindow, key: Qt.Key, *, repeat: bool = False) -> None:
-    window.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier, "", repeat))
+    QApplication.sendEvent(window, QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier, "", repeat))
 
 
 def test_shortcuts_are_ignored_while_loading_and_on_auto_repeat(
@@ -1090,3 +1090,316 @@ def test_error_toasts_stay_longer_and_close_on_click(qapp, make_window, db_path)
 
     window.show_notification("Fine", NotificationType.SUCCESS)
     assert toast.timer.interval() == 3000
+
+
+# Keyboard, row menu, result count.
+
+ZAP_URLS = [f"http://streams.example/{name}" for name in ("a", "b", "c", "d")]
+
+
+@pytest.fixture
+def zap_window(qapp, make_window, db_path, tmp_path):
+    path = tmp_path / "zap.m3u"
+    path.write_text(
+        "#EXTM3U\n" + "".join(f"#EXTINF:-1,{url[-1].upper()}\n{url}\n" for url in ZAP_URLS), encoding="utf-8"
+    )
+    window = make_window(db_path)
+    window.playlist_controller.load_playlist(str(path))
+    _wait_for_render(qapp, window)
+    window.show()
+    qapp.processEvents()
+    return window
+
+
+@pytest.fixture
+def mutes(monkeypatch) -> list[bool]:
+    """VLC is disabled in tests, so record the mute requests instead."""
+    calls: list[bool] = []
+
+    def toggle(_self) -> bool:
+        calls.append(True)
+        return False
+
+    monkeypatch.setattr(PlayerWidget, "toggle_mute", toggle)
+    return calls
+
+
+def _select(view, row: int) -> None:
+    view.setCurrentIndex(view.channel_model.index(row))
+
+
+def _key(widget, key: Qt.Key, mods=Qt.KeyboardModifier.NoModifier) -> None:
+    widget.setFocus()
+    QTest.keyClick(widget, key, mods)
+
+
+@pytest.mark.parametrize("tab", [0, 1, 2])
+def test_enter_plays_the_selected_row_in_every_list(qapp, zap_window, played_urls, tab):
+    window = zap_window
+    for channel in window.playlist_controller.get_current_playlist().channels[:2]:
+        window.favorites_controller.add_favorite(channel)
+        window.history_controller.record_channel(channel, window._active_playlist_path)
+    window.left_panel.tabs.setCurrentIndex(tab)
+    view = [window.left_panel.channel_list, window.left_panel.favorites_list, window.left_panel.recent_list][tab]
+    _select(view, 1)
+
+    _key(view, Qt.Key.Key_Return)
+
+    assert played_urls == [view.channel_model.channel_at(view.currentIndex().row()).url]
+
+
+def test_space_plays_the_highlighted_row_when_nothing_is_playing(zap_window, played_urls):
+    view = zap_window.left_panel.channel_list
+    _select(view, 2)
+
+    _key(view, Qt.Key.Key_Space)
+
+    assert played_urls == [ZAP_URLS[2]]
+
+
+def test_single_key_shortcuts_reach_past_lists_but_not_text_fields_or_buttons(zap_window, played_urls, mutes):
+    panel = zap_window.left_panel
+    _select(panel.channel_list, 0)
+
+    _key(panel.channel_list, Qt.Key.Key_M)
+    assert len(mutes) == 1
+
+    _key(panel.search_bar, Qt.Key.Key_M)
+    _key(panel.search_bar, Qt.Key.Key_Space)
+    _key(panel.search_bar, Qt.Key.Key_Backspace)
+    _key(panel.search_current_group_checkbox, Qt.Key.Key_Space)
+    assert len(mutes) == 1
+    assert played_urls == []
+    assert not panel.search_current_group_checkbox.isChecked()
+
+    _key(panel.sort_combo, Qt.Key.Key_M)
+    assert len(mutes) == 2
+    _key(panel.channel_list, Qt.Key.Key_L, Qt.KeyboardModifier.ControlModifier)
+    assert panel.tabs.currentIndex() == 0
+
+
+def test_keys_forwarded_from_fullscreen_ignore_what_holds_focus_behind_it(zap_window, played_urls):
+    window = zap_window
+    window.left_panel.search_bar.setFocus()
+    window.right_panel.player_widget.is_fullscreen = True
+
+    _press(window, Qt.Key.Key_PageDown)
+
+    window.right_panel.player_widget.is_fullscreen = False
+    assert played_urls == [ZAP_URLS[0]]
+
+
+def test_down_from_search_reaches_the_list_and_escape_clears_it(zap_window):
+    panel = zap_window.left_panel
+    panel.search_bar.setFocus()
+    panel.search_bar.setText("b")  # not a letter of "Uncategorized"
+
+    _key(panel.search_bar, Qt.Key.Key_Down)
+
+    assert panel.channel_list.hasFocus()
+    assert panel.channel_list.channel_model.rowCount() == 1  # the pending search ran first
+    assert panel.channel_list.currentIndex().row() == 0
+
+    _key(panel.search_bar, Qt.Key.Key_Escape)
+    assert panel.search_bar.text() == ""
+
+
+def test_escape_cancels_a_load(qapp, loaded_window, held, other_playlist_file):
+    window = loaded_window
+    window.show()
+    window.playlist_controller.load_playlist(_file_source(other_playlist_file))
+
+    _key(window.loading_overlay, Qt.Key.Key_Escape)
+
+    assert window._load is None
+    assert window.loading_overlay.isHidden()
+
+
+def test_page_keys_step_through_the_open_list_and_stop_at_the_ends(zap_window, played_urls):
+    window = zap_window
+    view = window.left_panel.channel_list
+    badge = view.channel_model.BadgesRole
+    search = window.left_panel.search_bar
+
+    _key(window, Qt.Key.Key_PageDown)
+    for _ in range(5):
+        _key(window, Qt.Key.Key_PageDown)
+
+    assert played_urls == ZAP_URLS
+    assert view.currentIndex().row() == 3
+    assert ("PLAYING", "live") in view.channel_model.index(3).data(badge)
+
+    played_urls.clear()
+    _key(window, Qt.Key.Key_PageUp)
+    _press(window, Qt.Key.Key_PageUp, repeat=True)
+    _key(view, Qt.Key.Key_PageUp)  # the focused list scrolls instead
+    _key(search, Qt.Key.Key_PageUp)
+    assert played_urls == [ZAP_URLS[2]]
+
+
+def test_zapping_the_recent_tab_visits_every_channel(zap_window, played_urls):
+    window = zap_window
+    panel = window.left_panel
+    for row in range(4):
+        _select(panel.channel_list, row)
+        _key(panel.channel_list, Qt.Key.Key_Return)
+    panel.tabs.setCurrentIndex(2)
+    model = panel.recent_list.channel_model
+    order = [model.channel_at(row).url for row in range(model.rowCount())]
+    start = order.index(ZAP_URLS[3])
+    played_urls.clear()
+
+    for _ in range(4):
+        _key(window, Qt.Key.Key_PageDown)
+
+    assert played_urls == order[start + 1 :]
+    assert panel.recent_list.currentIndex().data(model.ChannelRole).url == order[-1]
+
+
+def test_backspace_toggles_between_the_two_last_channels(zap_window, played_urls):
+    window = zap_window
+    view = window.left_panel.channel_list
+    for row in (0, 2):
+        _select(view, row)
+        _key(view, Qt.Key.Key_Return)
+    played_urls.clear()
+
+    _key(view, Qt.Key.Key_Backspace)
+    _key(view, Qt.Key.Key_Backspace)
+
+    assert played_urls == [ZAP_URLS[0], ZAP_URLS[2]]
+
+
+def test_volume_keys_and_wheel_save_like_the_slider(zap_window, db_path):
+    window = zap_window
+    slider = window.right_panel.volume_slider
+    slider.setValue(50)
+    view = window.left_panel.channel_list
+
+    _key(view, Qt.Key.Key_Up, Qt.KeyboardModifier.ControlModifier)
+    _key(view, Qt.Key.Key_Up, Qt.KeyboardModifier.ControlModifier)
+    _key(view, Qt.Key.Key_Down, Qt.KeyboardModifier.ControlModifier)
+    assert slider.value() == 55
+
+    point = QPointF(5, 5)
+    for delta in (60, 60, -240):
+        wheel = QWheelEvent(
+            point,
+            point,
+            QPoint(),
+            QPoint(0, delta),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(window.right_panel.player_widget.video_surface, wheel)
+
+    assert slider.value() == 50
+    assert _reload_settings(db_path).get_setting("volume", 100) == 50
+
+
+def _row_menu(view, row: int) -> QMenu:
+    """Press the Menu key on a row."""
+    _select(view, row)
+    QApplication.sendEvent(view, QContextMenuEvent(QContextMenuEvent.Reason.Keyboard, QPoint(5, 5)))
+    menu = QApplication.activePopupWidget()
+    assert isinstance(menu, QMenu)
+    menu.close()
+    return menu
+
+
+def _actions(menu: QMenu) -> dict:
+    return {action.text(): action for action in menu.actions() if not action.isSeparator()}
+
+
+def test_row_menu_plays_and_toggles_favorites(zap_window, played_urls):
+    panel = zap_window.left_panel
+    view = panel.channel_list
+
+    _actions(_row_menu(view, 1))["Play"].trigger()
+    _actions(_row_menu(view, 2))["Add to favorites"].trigger()
+
+    assert played_urls == [ZAP_URLS[1]]
+    assert [channel.url for channel in zap_window.favorites_controller.get_favorites()] == [ZAP_URLS[2]]
+    panel.tabs.setCurrentIndex(1)
+    assert list(_actions(_row_menu(panel.favorites_list, 0))) == ["Play", "Remove from favorites", "Copy stream URL"]
+
+
+def test_right_click_opens_the_menu_of_the_row_under_the_mouse(zap_window, played_urls):
+    view = zap_window.left_panel.channel_list
+    position = view.visualRect(view.channel_model.index(2)).center()
+
+    QApplication.sendEvent(view.viewport(), QContextMenuEvent(QContextMenuEvent.Reason.Mouse, position))
+    menu = QApplication.activePopupWidget()
+    menu.close()
+    _actions(menu)["Play"].trigger()
+
+    assert played_urls == [ZAP_URLS[2]]
+
+
+def test_favorite_of_a_removed_source_can_be_removed(zap_window):
+    window = zap_window
+    gone = Channel(name="Gone", url="http://gone.example/1", playlist_path="file::/nowhere.m3u")
+    window.favorites_controller.add_favorite(gone)
+    window.left_panel.tabs.setCurrentIndex(1)
+
+    _actions(_row_menu(window.left_panel.favorites_list, 0))["Remove from favorites"].trigger()
+
+    assert window.favorites_controller.get_favorites() == []
+
+
+def test_copying_an_xtream_stream_url_warns_and_never_shows_it(qapp, xtream_window, caplog):
+    window = xtream_window
+    view = window.left_panel.channel_list
+    url = f"http://provider.example:8080/live/user/{XTREAM_PASSWORD}/1.ts"
+    view.set_channels([Channel(name="One", url=url, playlist_path=window.xtream_identity)])
+
+    actions = _actions(_row_menu(view, 0))
+    with caplog.at_level(logging.DEBUG):
+        actions["Copy stream URL (contains your login)"].trigger()
+
+    assert QApplication.clipboard().text() == url
+    assert url not in caplog.text
+    assert window.notification.text() == "Stream URL copied"
+
+
+@pytest.mark.parametrize("answer", [QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes])
+def test_clear_history_asks_first_and_defaults_to_cancel(zap_window, monkeypatch, answer):
+    window = zap_window
+    view = window.left_panel.channel_list
+    _actions(_row_menu(view, 0))["Play"].trigger()
+    window.left_panel.tabs.setCurrentIndex(2)
+    defaults = []
+
+    def ask(_parent, _title, _text, _buttons, default):
+        defaults.append(default)
+        return answer
+
+    monkeypatch.setattr(QMessageBox, "question", ask)
+    _actions(_row_menu(window.left_panel.recent_list, 0))["Clear history"].trigger()
+
+    assert defaults == [QMessageBox.StandardButton.Cancel]
+    remaining = len(window.history_controller.get_recent_channels())
+    assert remaining == (1 if answer == QMessageBox.StandardButton.Cancel else 0)
+    assert window.left_panel.recent_list.channel_model.rowCount() == remaining
+
+
+def test_result_count_and_clear_filters(zap_window):
+    window = zap_window
+    panel = window.left_panel
+    assert panel.count_label.text() == "4 channels"
+    assert panel.count_label.accessibleName() == "4 channels"
+
+    panel.search_bar.setText("zzz")
+    window._refresh_channel_list()
+    assert panel.count_label.text() == "0 channels"
+    button = next(b for b in panel.findChildren(QPushButton) if b.text() == "Clear filters")
+    assert button.focusPolicy() & Qt.FocusPolicy.TabFocus
+
+    button.click()
+
+    assert panel.search_bar.text() == ""
+    assert panel.category_combo.currentIndex() == 0
+    assert panel.channel_list.channel_model.rowCount() == 4
+    assert panel.count_label.text() == "4 channels"
