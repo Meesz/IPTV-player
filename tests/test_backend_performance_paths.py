@@ -244,8 +244,8 @@ def test_epg_parse_restores_gc_state_on_error(tmp_path):
 
 def _fetch_channels(monkeypatch, credentials, streams):
     client = XtreamClient()
-    monkeypatch.setattr(client, "fetch_live_categories", lambda creds: {"1": "News"})
-    monkeypatch.setattr(client, "_request_json", lambda creds, params: streams)
+    monkeypatch.setattr(client, "fetch_live_categories", lambda creds, **_kwargs: {"1": "News"})
+    monkeypatch.setattr(client, "_request_json", lambda creds, params, cancel_callback=None: streams)
     return client.fetch_live_channels(credentials)
 
 

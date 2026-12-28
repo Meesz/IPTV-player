@@ -1,6 +1,8 @@
 import hashlib
 import logging
 import re
+from collections.abc import Callable
+from concurrent.futures import CancelledError
 from pathlib import Path
 
 from core.errors import ParsingError
@@ -20,13 +22,18 @@ _EXTINF_RE = re.compile(
 )
 # Values may be double-quoted, single-quoted, or bare (e.g. ``tvg-id=foo``).
 _ATTRIBUTE_RE = re.compile(r'(\w[\w-]*)=(?:"([^"]*)"|\'([^\']*)\'|([^\s,"\']+))')
+_CANCEL_CHECK_LINES = 2000
 
 
 class M3UParser:
     """Parser for M3U/M3U8 playlists."""
 
     @staticmethod
-    def parse(file_path: str | Path) -> Playlist:  # noqa: PLR0912, PLR0915  (parser dispatch; pre-existing size)
+    def parse(  # noqa: PLR0912, PLR0915  (parser dispatch; pre-existing size)
+        file_path: str | Path,
+        *,
+        cancel_callback: Callable[[], bool] | None = None,
+    ) -> Playlist:
         file_path = Path(file_path)
         if not file_path.exists():
             raise FileNotFoundError(f"M3U file not found: {file_path}")
@@ -50,7 +57,9 @@ class M3UParser:
             raise ParsingError("Missing #EXTM3U header")
 
         pending_channel: dict[str, str] | None = None
-        for line in lines[1:]:
+        for index, line in enumerate(lines[1:]):
+            if cancel_callback is not None and index % _CANCEL_CHECK_LINES == 0 and cancel_callback():
+                raise CancelledError("Playlist parsing cancelled")
             value = line.strip()
             if not value:
                 continue

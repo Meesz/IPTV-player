@@ -5,10 +5,11 @@ from collections.abc import MutableMapping
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from PyQt6.QtCore import QMessageLogContext, QtMsgType, qInstallMessageHandler
+from PyQt6.QtCore import QCoreApplication, QMessageLogContext, QThread, QtMsgType, qInstallMessageHandler
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
+from core.bounded_download import remove_temporary_downloads
 from core.redaction import RedactingFormatter
 from core.services.epg_service import EPGService
 from core.services.favorites_service import FavoritesService
@@ -21,6 +22,7 @@ from infra.db.history_repository import HistoryRepository
 from infra.db.playlist_repository import PlaylistRepository
 from infra.db.settings_repository import SettingsRepository
 from infra.db.sqlite_connection import SQLiteConnection
+from ui.controllers.background_tasks import wait_for_background_tasks
 from ui.controllers.epg_controller import EPGController
 from ui.controllers.favorites_controller import FavoritesController
 from ui.controllers.history_controller import HistoryController
@@ -38,6 +40,8 @@ def _resolve_log_level() -> int:
 LOG_FILE_NAME = "iptv_player.log"
 LOG_MAX_BYTES = 5 * 1024 * 1024
 LOG_BACKUP_COUNT = 2
+# closeEvent has already waited for background work; this is only a last check.
+_EXIT_WAIT_MS = 100
 
 logger = logging.getLogger(__name__)
 qt_logger = logging.getLogger("qt")
@@ -108,18 +112,32 @@ def _show_critical_dialog(title: str, message: str) -> None:
     QMessageBox.critical(None, title, message)
 
 
+def _can_show_dialog() -> bool:
+    """Widgets may only be created on the GUI thread of a running QApplication."""
+    app = QApplication.instance()
+    return app is not None and not QCoreApplication.closingDown() and QThread.currentThread() == app.thread()
+
+
 def _install_exception_hook() -> None:
     default_hook = sys.excepthook
+    dialog_open = False
 
     def _handle_exception(exc_type, exc_value, exc_traceback) -> None:
-        logger.exception(
+        nonlocal dialog_open
+        logger.error(
             "Unhandled application error",
             exc_info=(exc_type, exc_value, exc_traceback),
         )
-        _show_critical_dialog(
-            "Application Error",
-            f"Simple IPTV Player hit an unexpected error.\n\n{exc_value}",
-        )
+        # The dialog runs an event loop, so a repeating error would otherwise stack dialogs.
+        if not dialog_open and _can_show_dialog():
+            dialog_open = True
+            try:
+                _show_critical_dialog(
+                    "Application Error",
+                    f"Simple IPTV Player hit an unexpected error.\n\n{exc_value}",
+                )
+            finally:
+                dialog_open = False
         default_hook(exc_type, exc_value, exc_traceback)
 
     sys.excepthook = _handle_exception
@@ -183,7 +201,20 @@ def main() -> int:
     window.show()
     exit_code = app.exec()
     logger.info("=== Session end (exit code %s) ===", exit_code)
+    if not wait_for_background_tasks(_EXIT_WAIT_MS):
+        _force_exit(exit_code)
     return exit_code
+
+
+def _force_exit(exit_code: int) -> None:
+    """Leave without Qt teardown, which would block on (or abort under) a stuck worker thread."""
+    logger.warning("Background work is still blocked; exiting without waiting for it")
+    remove_temporary_downloads()
+    logging.shutdown()
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            stream.flush()
+    os._exit(exit_code)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
-from PyQt6.QtCore import QObject, QThreadPool, pyqtSignal
+from PyQt6.QtCore import QObject, pyqtSignal
 
 from core.models import ParseWarning, Program, XtreamCredentials
 from core.services.epg_service import EPGService
-from ui.controllers.background_tasks import BackgroundTask, create_background_task
+from ui.controllers.background_tasks import BackgroundTask, create_background_task, create_task_pool
 
 
 class EPGController(QObject):
@@ -16,7 +16,7 @@ class EPGController(QObject):
     def __init__(self, service: EPGService):
         super().__init__()
         self.service = service
-        self._thread_pool = QThreadPool.globalInstance() or QThreadPool()
+        self._thread_pool = create_task_pool()
         self._active_task_id: int | None = None
         self._task_sequence = 0
         self._cancelled_task_ids: set[int] = set()

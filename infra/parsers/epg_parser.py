@@ -4,7 +4,8 @@ import logging
 import os
 import re
 import xml.etree.ElementTree as ET
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import CancelledError
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 from xml.parsers import expat
@@ -18,6 +19,7 @@ logger = logging.getLogger(__name__)
 # (billion laughs, quadratic blowup); ElementTree never fetches external entities. Those
 # two together are why the EPG parser does not need defusedxml, so refuse older expat.
 _MIN_EXPAT_VERSION = (2, 4, 1)
+_CANCEL_CHECK_PROGRAMMES = 2000
 
 
 class _LimitedReader:
@@ -98,12 +100,16 @@ class EPGParser:
         return datetime.strptime(base, "%Y%m%d%H%M") if len(base) == 12 else datetime.strptime(base, "%Y%m%d%H%M%S")
 
     @staticmethod
-    def parse(file_path: str) -> dict[str, EPGChannel]:
-        parsed, _warnings = EPGParser.parse_with_warnings(file_path)
+    def parse(file_path: str, *, cancel_callback: Callable[[], bool] | None = None) -> dict[str, EPGChannel]:
+        parsed, _warnings = EPGParser.parse_with_warnings(file_path, cancel_callback=cancel_callback)
         return parsed
 
     @staticmethod
-    def parse_with_warnings(file_path: str) -> tuple[dict[str, EPGChannel], list[ParseWarning]]:
+    def parse_with_warnings(
+        file_path: str,
+        *,
+        cancel_callback: Callable[[], bool] | None = None,
+    ) -> tuple[dict[str, EPGChannel], list[ParseWarning]]:
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"EPG file not found: {file_path}")
 
@@ -115,18 +121,23 @@ class EPGParser:
         gc_was_enabled = gc.isenabled()
         gc.disable()
         try:
-            return EPGParser._parse_stream(file_path)
+            return EPGParser._parse_stream(file_path, cancel_callback)
         finally:
             if gc_was_enabled:
                 gc.enable()
 
     @staticmethod
-    def _parse_stream(file_path: str) -> tuple[dict[str, EPGChannel], list[ParseWarning]]:
+    def _parse_stream(
+        file_path: str,
+        cancel_callback: Callable[[], bool] | None,
+    ) -> tuple[dict[str, EPGChannel], list[ParseWarning]]:
         epg_data: dict[str, EPGChannel] = {}
         warnings: list[ParseWarning] = []
         seen: dict[tuple[str, int], int] = {}
         duplicates = 0
-        for program in EPGParser._iter_programmes(file_path):
+        for index, program in enumerate(EPGParser._iter_programmes(file_path)):
+            if cancel_callback is not None and index % _CANCEL_CHECK_PROGRAMMES == 0 and cancel_callback():
+                raise CancelledError("EPG parsing cancelled")
             channel_id = program.get("channel")
             if not channel_id:
                 continue

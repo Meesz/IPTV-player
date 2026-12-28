@@ -1,8 +1,9 @@
 import logging
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from PyQt6.QtCore import QSize, Qt, QThreadPool
+from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -19,6 +20,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core.models import Channel, Playlist, PlaylistReference, PlaylistSourceType, Program
+from ui.controllers.background_tasks import wait_for_background_tasks
 from ui.controllers.epg_controller import EPGController
 from ui.controllers.favorites_controller import FavoritesController
 from ui.controllers.history_controller import HistoryController
@@ -895,33 +897,43 @@ class MainWindow(QMainWindow):
         super().keyPressEvent(event)
 
     def closeEvent(self, event) -> None:
+        # Read before shutdown releases the player and may leave fullscreen.
+        settings: dict[str, object] = {}
+        self._run_close_step("read settings", lambda: settings.update(self._settings_snapshot()))
+        self._run_close_step("stop player", self.right_panel.player_widget.shutdown)
+        self._run_close_step("cancel playlist load", self.playlist_controller.cancel_loading)
+        self._run_close_step("cancel guide load", self.epg_controller.cancel_loading)
+        self._run_close_step("save settings", lambda: self.settings_controller.save_settings(settings))
+        # BackgroundTask.run only emits signals, so waiting here cannot deadlock on the GUI thread.
+        self._run_close_step("wait for background work", lambda: wait_for_background_tasks(_SHUTDOWN_WAIT_MS))
+        super().closeEvent(event)
+
+    def _settings_snapshot(self) -> dict[str, object]:
+        player_widget = self.right_panel.player_widget
         is_muted = (
-            self.right_panel.player_widget.player.audio_get_mute()
-            if getattr(self.right_panel.player_widget, "vlc_available", False)
-            and self.right_panel.player_widget.player is not None
+            player_widget.player.audio_get_mute()
+            if getattr(player_widget, "vlc_available", False) and player_widget.player is not None
             else False
         )
-        self.settings_controller.save_settings(
-            {
-                "theme": self._theme,
-                "window_width": self.width(),
-                "window_height": self.height(),
-                "is_muted": is_muted,
-                "splitter_sizes": tuple(self.splitter.sizes()),
-                "active_tab_index": self.left_panel.tabs.currentIndex(),
-                "selected_category": self.left_panel.category_combo.currentText() or "All",
-                "search_text": self.left_panel.search_bar.text(),
-                "left_panel_visible": self.left_panel.isVisible(),
-            }
-        )
-        self.right_panel.player_widget.shutdown()
-        self.playlist_controller.cancel_loading()
-        self.epg_controller.cancel_loading()
-        # BackgroundTask.run only emits signals, so waiting here cannot deadlock on the GUI thread.
-        pool = QThreadPool.globalInstance()
-        if pool is not None:
-            pool.waitForDone(_SHUTDOWN_WAIT_MS)
-        super().closeEvent(event)
+        return {
+            "theme": self._theme,
+            "window_width": self.width(),
+            "window_height": self.height(),
+            "is_muted": is_muted,
+            "splitter_sizes": tuple(self.splitter.sizes()),
+            "active_tab_index": self.left_panel.tabs.currentIndex(),
+            "selected_category": self.left_panel.category_combo.currentText() or "All",
+            "search_text": self.left_panel.search_bar.text(),
+            "left_panel_visible": self.left_panel.isVisible(),
+        }
+
+    @staticmethod
+    def _run_close_step(description: str, step: Callable[[], object]) -> None:
+        try:
+            step()
+        except Exception as exc:
+            # str(exc) may echo a stream URL, so only the type is logged.
+            logger.warning("Could not %s while closing: %s", description, type(exc).__name__)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

@@ -1,6 +1,4 @@
-import contextlib
 import logging
-import tempfile
 from collections.abc import Callable
 from concurrent.futures import CancelledError
 from datetime import UTC, datetime
@@ -11,7 +9,7 @@ import requests
 from requests.exceptions import RequestException, Timeout
 
 from core import limits
-from core.bounded_download import USER_AGENT, read_bounded
+from core.bounded_download import USER_AGENT, read_bounded, temporary_download
 from core.errors import NetworkError, ParsingError, RepositoryError
 from core.models import EPGChannel, ParseWarning, Program
 from core.redaction import redact_text, redact_url
@@ -43,8 +41,8 @@ class EPGService:
         warnings: list[ParseWarning]
         try:
             self._emit_progress(progress_callback, "Parsing EPG data")
-            parsed_channels, warnings = EPGParser.parse_with_warnings(str(path_obj))
-        except ParsingError:
+            parsed_channels, warnings = EPGParser.parse_with_warnings(str(path_obj), cancel_callback=cancel_callback)
+        except (CancelledError, ParsingError):
             raise
         except ValueError as exc:
             logger.error("Failed to load EPG file %s: %s", path, exc)
@@ -75,7 +73,6 @@ class EPGService:
         cancel_callback: Callable[[], bool] | None = None,
     ) -> None:
         response = None
-        tmp_path: Path | None = None
         try:
             self._ensure_not_cancelled(cancel_callback)
             self._emit_progress(progress_callback, "Downloading EPG")
@@ -83,21 +80,22 @@ class EPGService:
             response.raise_for_status()
             parsed_url = urlparse(url)
             suffix = ".xml.gz" if parsed_url.path.endswith(".gz") else ".xml"
-            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp_file:
-                tmp_path = Path(tmp_file.name)
-                read_bounded(
-                    response,
-                    max_bytes=limits.MAX_EPG_DOWNLOAD_BYTES,
-                    deadline_seconds=limits.EPG_DOWNLOAD_DEADLINE_SECONDS,
-                    description="EPG download",
-                    sink=tmp_file,
+            with temporary_download(suffix) as tmp_path:
+                with tmp_path.open("wb") as tmp_file:
+                    read_bounded(
+                        response,
+                        max_bytes=limits.MAX_EPG_DOWNLOAD_BYTES,
+                        deadline_seconds=limits.EPG_DOWNLOAD_DEADLINE_SECONDS,
+                        description="EPG download",
+                        sink=tmp_file,
+                        cancel_callback=cancel_callback,
+                    )
+                self.load_epg_from_path(
+                    str(tmp_path),
+                    progress_callback=progress_callback,
+                    cancel_callback=cancel_callback,
                 )
-            self.load_epg_from_path(
-                str(tmp_path),
-                progress_callback=progress_callback,
-                cancel_callback=cancel_callback,
-            )
-        except NetworkError:
+        except (CancelledError, NetworkError):
             raise
         except Timeout as exc:
             raise NetworkError(f"Timed out loading EPG URL: {self._redact_url(url)}") from exc
@@ -109,9 +107,6 @@ class EPGService:
             logger.error("Unexpected EPG URL load failure (%s): %s", self._redact_url(url), redact_text(str(exc)))
             raise
         finally:
-            if tmp_path is not None:
-                with contextlib.suppress(OSError):
-                    tmp_path.unlink()
             if response is not None:
                 response.close()
 

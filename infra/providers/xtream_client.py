@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Callable
+from concurrent.futures import CancelledError
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 
@@ -37,13 +39,18 @@ class XtreamClient:
     def last_effective_credentials(self) -> XtreamCredentials | None:
         return self._last_effective_credentials
 
-    def validate_credentials(self, credentials: XtreamCredentials) -> dict[str, Any]:
+    def validate_credentials(
+        self,
+        credentials: XtreamCredentials,
+        *,
+        cancel_callback: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
         logger.info(
             "Validating Xtream credentials for %s (timeout=%ss)",
             credentials.normalized().redacted_summary(),
             self.timeout,
         )
-        payload = self._request_json(credentials, {})
+        payload = self._request_json(credentials, {}, cancel_callback)
         self._ensure_authenticated(payload)
         logger.info(
             "Xtream authentication succeeded for %s",
@@ -51,12 +58,17 @@ class XtreamClient:
         )
         return payload
 
-    def fetch_live_categories(self, credentials: XtreamCredentials) -> dict[str, str]:
+    def fetch_live_categories(
+        self,
+        credentials: XtreamCredentials,
+        *,
+        cancel_callback: Callable[[], bool] | None = None,
+    ) -> dict[str, str]:
         logger.debug(
             "Fetching Xtream live categories for %s",
             credentials.normalized().redacted_summary(),
         )
-        payload = self._request_json(credentials, {"action": "get_live_categories"})
+        payload = self._request_json(credentials, {"action": "get_live_categories"}, cancel_callback)
         if not isinstance(payload, list):
             logger.warning(
                 "Xtream categories payload had unexpected type for %s: %s",
@@ -79,13 +91,18 @@ class XtreamClient:
         )
         return categories
 
-    def fetch_live_channels(self, credentials: XtreamCredentials) -> list[Channel]:
+    def fetch_live_channels(
+        self,
+        credentials: XtreamCredentials,
+        *,
+        cancel_callback: Callable[[], bool] | None = None,
+    ) -> list[Channel]:
         logger.info(
             "Fetching Xtream live channels for %s",
             credentials.normalized().redacted_summary(),
         )
-        categories = self.fetch_live_categories(credentials)
-        payload = self._request_json(credentials, {"action": "get_live_streams"})
+        categories = self.fetch_live_categories(credentials, cancel_callback=cancel_callback)
+        payload = self._request_json(credentials, {"action": "get_live_streams"}, cancel_callback)
         if not isinstance(payload, list):
             logger.warning(
                 "Xtream live streams payload had unexpected type for %s: %s",
@@ -155,10 +172,11 @@ class XtreamClient:
         self,
         credentials: XtreamCredentials,
         params: dict[str, str],
+        cancel_callback: Callable[[], bool] | None = None,
     ) -> Any:
         normalized = credentials.normalized()
         self._last_effective_credentials = normalized
-        payload, effective_credentials = self._request_json_with_fallback(normalized, params)
+        payload, effective_credentials = self._request_json_with_fallback(normalized, params, cancel_callback)
         self._last_effective_credentials = effective_credentials
         return payload
 
@@ -166,7 +184,10 @@ class XtreamClient:
         self,
         credentials: XtreamCredentials,
         params: dict[str, str],
+        cancel_callback: Callable[[], bool] | None,
     ) -> tuple[Any, XtreamCredentials]:
+        if cancel_callback is not None and cancel_callback():
+            raise CancelledError("Xtream load cancelled")
         url = self._build_api_url(credentials, params)
         action = params.get("action", "authenticate")
         logger.debug(
@@ -189,7 +210,12 @@ class XtreamClient:
                 getattr(getattr(response, "headers", {}), "get", lambda *_args, **_kwargs: "")("Content-Type", ""),
             )
             return (
-                self._parse_json(response, source=credentials.redacted_summary(), action=action),
+                self._parse_json(
+                    response,
+                    source=credentials.redacted_summary(),
+                    action=action,
+                    cancel_callback=cancel_callback,
+                ),
                 credentials,
             )
         except DownloadLimitError as exc:
@@ -232,6 +258,7 @@ class XtreamClient:
                     payload, effective = self._request_json_with_fallback(
                         fallback_credentials,
                         params,
+                        cancel_callback,
                     )
                     logger.info(
                         "Xtream source required HTTPS; upgraded %s to %s",
@@ -273,9 +300,16 @@ class XtreamClient:
         return f"{credentials.server_url}/player_api.php?{urlencode(query)}"
 
     @staticmethod
-    def _parse_json(response: Response, *, source: str, action: str) -> Any:
+    def _parse_json(
+        response: Response,
+        *,
+        source: str,
+        action: str,
+        cancel_callback: Callable[[], bool] | None = None,
+    ) -> Any:
         body = read_bounded(
             response,
+            cancel_callback=cancel_callback,
             max_bytes=limits.MAX_XTREAM_RESPONSE_BYTES,
             deadline_seconds=limits.XTREAM_DOWNLOAD_DEADLINE_SECONDS,
             description="Xtream response",

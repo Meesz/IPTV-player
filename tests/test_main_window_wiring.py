@@ -217,20 +217,27 @@ def test_category_picked_by_search_filters_list_and_survives_restart(qapp, make_
     assert restarted.left_panel.category_combo.currentText() == "Sports"
 
 
-def test_closing_window_saves_settings_before_player_shutdown(loaded_window, monkeypatch):
+def test_closing_window_reads_settings_before_shutdown_and_saves_after(loaded_window, monkeypatch):
     calls: list[str] = []
+    real_snapshot = loaded_window._settings_snapshot
     real_save = loaded_window.settings_controller.save_settings
 
-    def spy_save(*args, **kwargs):
-        calls.append("save")
-        return real_save(*args, **kwargs)
+    def spy_snapshot():
+        calls.append("read")
+        return real_snapshot()
 
+    def spy_save(values):
+        calls.append("save")
+        assert "is_muted" in values
+        return real_save(values)
+
+    monkeypatch.setattr(loaded_window, "_settings_snapshot", spy_snapshot)
     monkeypatch.setattr(loaded_window.settings_controller, "save_settings", spy_save)
     monkeypatch.setattr(loaded_window.right_panel.player_widget, "shutdown", lambda: calls.append("shutdown"))
 
     loaded_window.close()
 
-    assert calls == ["save", "shutdown"]
+    assert calls == ["read", "shutdown", "save"]
 
 
 def test_closing_window_cancels_background_loads(loaded_window, monkeypatch):

@@ -922,10 +922,10 @@ def test_xtream_client_invalid_payload(monkeypatch):
 
 def test_playlist_service_logs_xtream_failure(caplog, tmp_path):
     class _FailingXtreamClient:
-        def validate_credentials(self, credentials):
+        def validate_credentials(self, credentials, **_kwargs):
             raise ValidationError("bad credentials")
 
-        def fetch_live_channels(self, credentials):
+        def fetch_live_channels(self, credentials, **_kwargs):
             return []
 
     service = _playlist_service(
@@ -1002,7 +1002,7 @@ def test_playlist_service_upgrades_xtream_reference_after_https_retry(tmp_path):
         def __init__(self):
             self.last_effective_credentials = None
 
-        def validate_credentials(self, credentials):
+        def validate_credentials(self, credentials, **_kwargs):
             self.last_effective_credentials = XtreamCredentials(
                 server_url="https://provider.example",
                 username=credentials.username,
@@ -1011,7 +1011,7 @@ def test_playlist_service_upgrades_xtream_reference_after_https_retry(tmp_path):
             )
             return {"user_info": {"auth": 1, "status": "Active"}}
 
-        def fetch_live_channels(self, credentials):
+        def fetch_live_channels(self, credentials, **_kwargs):
             self.last_effective_credentials = credentials
             return [
                 Channel(

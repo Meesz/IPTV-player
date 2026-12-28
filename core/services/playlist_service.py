@@ -1,6 +1,5 @@
 import logging
 import os
-import tempfile
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import CancelledError
@@ -11,7 +10,7 @@ import requests
 from requests.exceptions import HTTPError, RequestException, Timeout
 
 from core import limits
-from core.bounded_download import USER_AGENT, read_bounded
+from core.bounded_download import USER_AGENT, read_bounded, temporary_download
 from core.errors import NetworkError, ParsingError, ValidationError
 from core.models import Channel, ChannelQuery, Playlist, PlaylistReference, PlaylistSourceType
 from core.redaction import redact_identity, redact_text, redact_url
@@ -263,7 +262,9 @@ class PlaylistService:
         self._ensure_not_cancelled(cancel_callback)
         self._emit_progress(progress_callback, "Parsing playlist")
         try:
-            playlist = M3UParser.parse(path)
+            playlist = M3UParser.parse(path, cancel_callback=cancel_callback)
+        except CancelledError:
+            raise
         except FileNotFoundError:
             logger.error("Playlist file not found: %s", path)
             raise
@@ -288,18 +289,15 @@ class PlaylistService:
         update_current: bool = True,
     ) -> Playlist:
         url = reference.normalized_url()
-        tmp_path: Path | None = None
         try:
             self._ensure_not_cancelled(cancel_callback)
             self._emit_progress(progress_callback, "Downloading playlist")
             content = self._download_with_retries(url, max_retries=3, cancel_callback=cancel_callback)
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".m3u8") as tmp_file:
-                tmp_path = Path(tmp_file.name)
-                tmp_file.write(content)
-
-            self._ensure_not_cancelled(cancel_callback)
-            self._emit_progress(progress_callback, "Parsing playlist")
-            playlist = M3UParser.parse(str(tmp_path))
+            with temporary_download(".m3u8") as tmp_path:
+                tmp_path.write_bytes(content)
+                self._ensure_not_cancelled(cancel_callback)
+                self._emit_progress(progress_callback, "Parsing playlist")
+                playlist = M3UParser.parse(str(tmp_path), cancel_callback=cancel_callback)
             playlist.source_path = reference.source_identity
             playlist.source_reference = reference
             playlist.name = reference.display_label()
@@ -320,12 +318,6 @@ class PlaylistService:
         except Exception as exc:  # pragma: no cover - fallback
             logger.error("Unexpected playlist URL load failure (%s): %s", redact_url(url), redact_text(str(exc)))
             raise ParsingError(f"Failed to load playlist from URL: {redact_url(url)}") from exc
-        finally:
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink()
-                except OSError as exc:
-                    logger.warning("Could not remove temporary playlist file %s: %s", tmp_path, exc)
 
     def _load_from_xtream(
         self,
@@ -344,7 +336,7 @@ class PlaylistService:
         self._ensure_not_cancelled(cancel_callback)
         self._emit_progress(progress_callback, "Authenticating Xtream source")
         try:
-            self.xtream_client.validate_credentials(credentials)
+            self.xtream_client.validate_credentials(credentials, cancel_callback=cancel_callback)
             effective_credentials = self.xtream_client.last_effective_credentials or credentials
             logger.debug(
                 "Xtream authentication phase succeeded for %s",
@@ -359,7 +351,7 @@ class PlaylistService:
         self._ensure_not_cancelled(cancel_callback)
         self._emit_progress(progress_callback, "Fetching Xtream live channels")
         try:
-            channels = self.xtream_client.fetch_live_channels(effective_credentials)
+            channels = self.xtream_client.fetch_live_channels(effective_credentials, cancel_callback=cancel_callback)
             effective_credentials = self.xtream_client.last_effective_credentials or effective_credentials
         except (ValidationError, NetworkError, ParsingError):
             logger.exception(
@@ -422,6 +414,7 @@ class PlaylistService:
                     max_bytes=limits.MAX_PLAYLIST_DOWNLOAD_BYTES,
                     deadline_seconds=limits.PLAYLIST_DOWNLOAD_DEADLINE_SECONDS,
                     description="Playlist download",
+                    cancel_callback=cancel_callback,
                 )
             except NetworkError:
                 # Over-budget or too slow: retrying cannot help.
