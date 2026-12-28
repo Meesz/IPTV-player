@@ -78,6 +78,8 @@ class Channel:
     playlist_path: str = ""
     last_played_at: int | None = None
     id: int | None = None
+    http_user_agent: str = ""
+    http_referrer: str = ""
 
     def identity_key(self) -> tuple[str, str]:
         return (self.url, self.playlist_path or "")
@@ -226,6 +228,7 @@ class Playlist:
     channels: list[Channel] = field(default_factory=list)
     parse_warnings: list[ParseWarning] = field(default_factory=list)
     last_updated: int | None = None
+    epg_url: str = ""  # guide URL advertised by the playlist header
 
     # Internal indexes for faster lookups
     _categories: dict[str, list[Channel]] = field(default_factory=dict)

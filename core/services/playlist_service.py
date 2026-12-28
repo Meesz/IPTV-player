@@ -292,12 +292,21 @@ class PlaylistService:
         try:
             self._ensure_not_cancelled(cancel_callback)
             self._emit_progress(progress_callback, "Downloading playlist")
-            content = self._download_with_retries(url, max_retries=3, cancel_callback=cancel_callback)
+            served_from: list[str] = []
+            content = self._download_with_retries(
+                url, max_retries=3, cancel_callback=cancel_callback, final_url=served_from
+            )
             with temporary_download(".m3u8") as tmp_path:
                 tmp_path.write_bytes(content)
                 self._ensure_not_cancelled(cancel_callback)
                 self._emit_progress(progress_callback, "Parsing playlist")
-                playlist = M3UParser.parse(str(tmp_path), cancel_callback=cancel_callback)
+                playlist = M3UParser.parse(
+                    str(tmp_path),
+                    source_url=url,
+                    base_url=served_from[0] if served_from else url,
+                    source_name=reference.display_label(),
+                    cancel_callback=cancel_callback,
+                )
             playlist.source_path = reference.source_identity
             playlist.source_reference = reference
             playlist.name = reference.display_label()
@@ -399,7 +408,9 @@ class PlaylistService:
         url: str,
         max_retries: int = 3,
         cancel_callback: Callable[[], bool] | None = None,
+        final_url: list[str] | None = None,
     ) -> bytes:
+        """Download ``url``; the address it was served from (after redirects) is appended to ``final_url``."""
         if not self._is_valid_url(url):
             raise ValidationError(f"Invalid playlist URL: {redact_url(url)}")
 
@@ -412,6 +423,8 @@ class PlaylistService:
                 except BaseException:
                     response.close()
                     raise
+                if final_url is not None:
+                    final_url.append(getattr(response, "url", "") or url)
                 return read_bounded(
                     response,
                     max_bytes=limits.MAX_PLAYLIST_DOWNLOAD_BYTES,
