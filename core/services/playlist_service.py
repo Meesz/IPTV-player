@@ -222,7 +222,7 @@ class PlaylistService:
             ),
         )
 
-    def set_current_playlist(self, playlist: Playlist) -> None:
+    def set_current_playlist(self, playlist: Playlist | None) -> None:
         self._current_playlist = playlist
 
     def import_playlists(

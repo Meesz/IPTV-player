@@ -217,6 +217,9 @@ class PlayerWidget(QFrame):
         self._muted = False
         self._user_agent = ""
         self._referrer = ""
+        self._media = None  # of the running attempt, for its statistics
+        self._video_wanted = False  # VLC has a picture to show
+        self._video_covered = False  # something has to be drawn where the picture is
         self._generation = 0
         self._start_pending = False
         self._paused = False
@@ -295,10 +298,26 @@ class PlayerWidget(QFrame):
             self._embedding_warning = "Could not attach the video surface to VLC"
 
     def _show_video_page(self) -> None:
-        self.page_stack.setCurrentWidget(self.video_surface)
+        self._video_wanted = True
+        self._update_page()
 
     def _show_message_page(self) -> None:
-        self.page_stack.setCurrentWidget(self.message_surface)
+        self._video_wanted = False
+        self._update_page()
+
+    def set_video_covered(self, covered: bool) -> None:
+        """Hide the picture while something must be drawn over it; playback goes on.
+
+        The video surface is a native window, so it lies on top of any ordinary widget.
+        """
+        self._video_covered = covered
+        self._update_page()
+
+    def _update_page(self) -> None:
+        # Nothing of the main window lies over the fullscreen window.
+        hidden = self._video_covered and not self.is_fullscreen
+        visible = self._video_wanted and not hidden
+        self.page_stack.setCurrentWidget(self.video_surface if visible else self.message_surface)
 
     def _show_message(self, text: str) -> None:
         self.overlay_timer.stop()
@@ -354,9 +373,7 @@ class PlayerWidget(QFrame):
             self._show_message(message)
             self._set_state("error", message)
             return
-        self.current_url = url
-        self._user_agent = _clean_option_value(user_agent)
-        self._referrer = _clean_option_value(referrer)
+        self._set_source(url, user_agent, referrer)
 
         # The first start is immediate; further starts inside the window wait for the zapping to end.
         if not force and self.debounce_timer.isActive():
@@ -366,6 +383,16 @@ class PlayerWidget(QFrame):
             return
         self.debounce_timer.start()
         self._start()
+
+    def update_source(self, old_url: str, url: str, *, user_agent: str = "", referrer: str = "") -> None:
+        """Give later attempts at ``old_url`` a new address and headers; the running stream is left alone."""
+        if self.current_url == old_url:
+            self._set_source(url, user_agent, referrer)
+
+    def _set_source(self, url: str, user_agent: str, referrer: str) -> None:
+        self.current_url = url
+        self._user_agent = _clean_option_value(user_agent)
+        self._referrer = _clean_option_value(referrer)
 
     def _on_debounce_elapsed(self) -> None:
         if self._start_pending and self.current_url and self.player:
@@ -400,6 +427,7 @@ class PlayerWidget(QFrame):
                 media.add_option(f"http-referrer={self._referrer}")
 
             self.player.set_media(media)
+            self._media = media
             # Set after set_media, so events from the media it replaces keep the old number.
             self.event_handler.generation = self._generation
             self.player.play()
@@ -581,6 +609,8 @@ class PlayerWidget(QFrame):
     def _reset_watchdog_counters(self) -> None:
         self._has_played = False
         self._last_time: int | None = None
+        self._time_advanced = False
+        self._units_seen = 0
         self._length = 0
         self._waiting_ticks = 0
         self._stalled_ticks = 0
@@ -595,13 +625,21 @@ class PlayerWidget(QFrame):
                 self._handle_playback_error("The stream did not start")
             return
         position = self.player.get_time()
-        if position == self._last_time:
+        alive = position != self._last_time
+        if self._last_time is not None and position > max(self._last_time, 0):
+            self._time_advanced = True
+        self._last_time = position
+        # Some streams carry no usable clock; then only VLC's counters show that data still arrives.
+        if not self._time_advanced:
+            units = self._decoded_units()
+            alive = alive or units > self._units_seen
+            self._units_seen = units
+        if not alive:
             self._stable_ticks = 0
             self._stalled_ticks += 1
             if self._stalled_ticks >= _STALL_TIMEOUT_TICKS:
                 self._handle_playback_error("The stream stopped sending data")
             return
-        self._last_time = position
         self._length = self.player.get_length()
         self._stalled_ticks = 0
         self._stable_ticks += 1
@@ -611,6 +649,13 @@ class PlayerWidget(QFrame):
             self.reconnect_attempts = 0
         if self.current_state == "buffering":
             self._mark_live()
+
+    def _decoded_units(self) -> int:
+        """Audio and video blocks decoded and pictures shown so far; 0 when VLC cannot tell."""
+        stats = self.vlc.MediaStats()
+        if self._media is None or not self._media.get_stats(stats):
+            return 0
+        return stats.decoded_video + stats.decoded_audio + stats.displayed_pictures
 
     def _handle_playback_error(self, error_msg: str) -> None:
         message = _mask_urls(error_msg)
@@ -711,6 +756,7 @@ class PlayerWidget(QFrame):
         self.show()
         self._setup_player()
         self.is_fullscreen = True
+        self._update_page()
         self.cursor_timer.start()
 
     def _exit_fullscreen(self) -> None:
@@ -731,6 +777,7 @@ class PlayerWidget(QFrame):
         self.show()
         self._setup_player()
         self.is_fullscreen = False
+        self._update_page()
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape and self.is_fullscreen:

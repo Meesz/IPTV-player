@@ -6,7 +6,7 @@ from collections.abc import MutableMapping
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from PyQt6.QtCore import QCoreApplication, QMessageLogContext, QThread, QtMsgType, qInstallMessageHandler
+from PyQt6.QtCore import QCoreApplication, QMessageLogContext, Qt, QThread, QtMsgType, qInstallMessageHandler
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
@@ -146,6 +146,9 @@ def _install_exception_hook() -> None:
 
 
 def create_window() -> MainWindow:
+    # Only the video surface gets a native window: Qt would otherwise give its sibling one too,
+    # and that window takes the clicks meant for the loading card drawn over the player.
+    QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings)
     db_connection = SQLiteConnection()
     playlist_repo = PlaylistRepository(db_connection)
     settings_repo = SettingsRepository(db_connection)

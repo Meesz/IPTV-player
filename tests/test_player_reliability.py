@@ -28,6 +28,7 @@ def player(qapp, monkeypatch):
     vlc_player.get_time.return_value = 0
     vlc_player.is_playing.return_value = True
     instance = MagicMock()
+    instance.media_new.return_value.get_stats.return_value = False
     monkeypatch.setattr(VLCBackend, "initialize", classmethod(lambda cls: (True, "")))
     monkeypatch.setattr(VLCBackend, "get_vlc", classmethod(lambda cls: MagicMock()))
     monkeypatch.setattr(VLCBackend, "get_instance", classmethod(lambda cls: instance))
@@ -455,3 +456,79 @@ def test_no_vlc_instance_is_reported_as_unavailable(monkeypatch):
 
     assert success is False
     assert "VLC could not be started" in message
+
+
+def _with_statistics(widget, step):
+    """VLC reports statistics whose decoded count grows by ``step`` each time it is asked."""
+    media = widget.instance.media_new.return_value
+    seen = [0]
+
+    def get_stats(stats):
+        seen[0] += step
+        stats.decoded_video, stats.decoded_audio, stats.displayed_pictures = seen[0], 0, 0
+        return True
+
+    media.get_stats.side_effect = get_stats
+    widget.vlc.MediaStats = SimpleNamespace
+
+
+def test_a_stream_without_a_clock_lives_while_pictures_are_decoded(player):
+    _with_statistics(player, 25)
+    _playing(player)
+
+    _tick(player, 40)
+
+    assert player.current_state == "playing"
+    assert player.reconnect_attempts == 0
+
+
+def test_a_stream_without_a_clock_stalls_when_decoding_stops(player):
+    _with_statistics(player, 0)
+    _playing(player)
+
+    _tick(player, 14)
+
+    assert player.current_state == "reconnecting"
+
+
+def test_a_clock_that_stops_is_a_stall_even_while_statistics_grow(player):
+    _with_statistics(player, 25)
+    _playing(player)
+    _tick(player, 3, advance=True)
+
+    _tick(player, 12)
+
+    assert player.current_state == "reconnecting"
+
+
+def test_a_new_source_address_is_used_by_later_attempts_only(player, caplog):
+    _playing(player)
+    started = player.instance.media_new.call_count
+
+    player.update_source(URL, OTHER, user_agent="UA/2")
+
+    assert player.instance.media_new.call_count == started
+    assert player.current_state == "playing"
+    assert player.retry_now()
+    player.instance.media_new.assert_called_with(OTHER)
+    player.instance.media_new.return_value.add_option.assert_any_call("http-user-agent=UA/2")
+    assert "SECRETTOKEN" not in caplog.text
+
+    player.update_source("http://unrelated.example/x", URL)
+    assert player.current_url == OTHER
+
+
+def test_a_covered_video_stays_hidden_while_the_stream_runs(player):
+    _playing(player)
+    _fire(player, "vout", 1)
+    assert player.page_stack.currentWidget() is player.video_surface
+
+    player.set_video_covered(True)
+    _fire(player, "vout", 1)
+
+    assert player.page_stack.currentWidget() is player.message_surface
+    assert player.current_state == "playing"
+    player.player.stop.assert_not_called()
+
+    player.set_video_covered(False)
+    assert player.page_stack.currentWidget() is player.video_surface

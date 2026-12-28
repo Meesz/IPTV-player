@@ -68,6 +68,9 @@ class PlaylistController(QObject):
             return self.service.current_playlist.get_channels_by_category(category)
         return []
 
+    def unload_current_playlist(self) -> None:
+        self.service.set_current_playlist(None)
+
     def search_channels(
         self,
         query: str,

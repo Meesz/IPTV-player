@@ -45,6 +45,7 @@ from core.models import (
     category_value,
     stream_url_rebinder,
 )
+from core.services.epg_service import LOADED_AT_FORMAT
 from ui.controllers.background_tasks import wait_for_background_tasks
 from ui.controllers.epg_controller import EPGController
 from ui.controllers.favorites_controller import FavoritesController
@@ -69,7 +70,6 @@ _SHUTDOWN_WAIT_MS = 2000
 
 # Provider guides can be tens of MB; reuse the cached guide until it is this old.
 _PROVIDER_EPG_REFRESH_INTERVAL = timedelta(hours=12)
-_EPG_LOADED_AT_FORMAT = "%Y-%m-%d %H:%M"
 _NOW_NEXT_INTERVAL_MS = 30_000
 # How much of the window's top edge must be on a screen for it to be dragged back by hand.
 _REACHABLE_TITLE_WIDTH = 100
@@ -87,6 +87,21 @@ class _Load:
 
     shown_before: PlaylistReference | None  # the source on screen when it started
     rendering: bool = False  # False while the source is still being fetched
+
+
+def _connection(reference: PlaylistReference) -> tuple[str, str]:
+    """Where a source's channels come from, including the password that is not part of its identity."""
+    password = reference.normalized_xtream().password if reference.source_type == PlaylistSourceType.XTREAM else ""
+    return reference.source_identity, password
+
+
+def _header_source(channel: Channel, playlist: Playlist | None, active_path: str) -> Channel:
+    """The entry whose HTTP headers apply: favorites and history rows do not store them."""
+    if channel.http_user_agent or channel.http_referrer:
+        return channel
+    if playlist and channel.playlist_path in ("", active_path):
+        return playlist.find_channel(channel.url, channel.name, channel.group) or channel
+    return channel
 
 
 def _advertised_guide(playlist: Playlist) -> str:
@@ -125,6 +140,8 @@ class MainWindow(QMainWindow):
         # Tells entries sharing a URL apart. Not stored, so at startup the last of them wins.
         self._pending_channel_name = ""
         self._load: _Load | None = None
+        # The active source was edited, so the channels on screen are those of its old address.
+        self._list_is_stale = False
         # Zapping: the last Page Up/Down target and the Recent order it walks through.
         self._zap_key: tuple[str, str] | None = None
         self._recent_walk: list[Channel] = []
@@ -308,6 +325,7 @@ class MainWindow(QMainWindow):
         self._connect_library_signals()
 
     def _connect_library_signals(self) -> None:
+        self.epg_controller.stale_load_finished.connect(self._update_epg_status_label)
         self.left_panel.manage_sources_requested.connect(self._open_playlist_manager)
         self.left_panel.clear_filters_requested.connect(self._clear_filters)
         self.right_panel.player_widget.volume_step_requested.connect(self._step_volume)
@@ -343,8 +361,26 @@ class MainWindow(QMainWindow):
         self.splitter.setSizes(list(settings.splitter_sizes))
         self._update_epg_status_label()
 
+    def _read[T](self, read: Callable[[], T], fallback: T, what: str) -> T:
+        """A failed database read is reported, and whatever was being shown goes on without it."""
+        try:
+            return read()
+        except RepositoryError as exc:
+            logger.warning("Could not read the %s: %s", what, exc)
+            self._show_error(f"Could not read your {what}. Check free disk space, then restart the app.")
+            return fallback
+
+    def _favorites(self) -> list[Channel]:
+        return self._read(self.favorites_controller.get_favorites, [], "favorites")
+
+    def _is_favorite(self, channel: Channel) -> bool:
+        return self._read(partial(self.favorites_controller.is_favorite, channel), False, "favorites")
+
+    def _recent(self, limit: int) -> list[Channel]:
+        return self._read(partial(self.history_controller.get_recent_channels, limit=limit), [], "watch history")
+
     def _favorite_keys(self) -> set[tuple[str, str]]:
-        return {channel.identity_key() for channel in self.favorites_controller.get_favorites()}
+        return {channel.identity_key() for channel in self._favorites()}
 
     def _current_channel_key(self) -> tuple[str, str] | None:
         if not self._current_channel:
@@ -355,12 +391,15 @@ class MainWindow(QMainWindow):
         if not self.settings_controller.get_setting("show_now_playing_in_list", True):
             return {}
         programs: dict[str, Program] = {}
-        for channel in channels:
-            if not channel.epg_id:
-                continue
-            program = self.epg_controller.get_current_program(channel.epg_id)
-            if program:
-                programs[channel.epg_id] = program
+        try:
+            for channel in channels:
+                if not channel.epg_id:
+                    continue
+                program = self.epg_controller.get_current_program(channel.epg_id)
+                if program:
+                    programs[channel.epg_id] = program
+        except RepositoryError as exc:
+            logger.warning("Could not read the guide: %s", exc)
         return programs
 
     def _current_playlist(self) -> Playlist | None:
@@ -403,13 +442,17 @@ class MainWindow(QMainWindow):
         )
 
     def _refresh_favorites(self, *, refresh_channels: bool = True) -> None:
-        favorites = self.favorites_controller.get_favorites()
+        favorites = self._favorites()
         program_map = self._current_programs_for_channels(favorites)
+        sources: list[PlaylistReference] = self._read(
+            self.playlist_controller.get_saved_playlists, [], "playlist library"
+        )
         self.left_panel.add_favorites(
             favorites,
             current_programs=program_map,
             show_now_playing=self.settings_controller.get_setting("show_now_playing_in_list", True),
             current_channel_key=self._current_channel_key(),
+            source_names={source.source_identity: source.display_label() for source in sources},
         )
         if self._current_channel:
             self._refresh_favorite_button()
@@ -419,7 +462,7 @@ class MainWindow(QMainWindow):
             self._refresh_channel_list(keep_scroll=True)
 
     def _refresh_recent_channels(self) -> None:
-        recent = self.history_controller.get_recent_channels(limit=12)
+        recent = self._recent(12)
         program_map = self._current_programs_for_channels(recent)
         self.left_panel.add_recent_channels(
             recent,
@@ -434,6 +477,7 @@ class MainWindow(QMainWindow):
         playlist = self._current_playlist()
         self._load = _Load(shown_before=playlist.source_reference if playlist else None)
         self._set_main_interaction_enabled(False)
+        self.right_panel.player_widget.set_video_covered(True)
         self.loading_overlay.show_message("Loading playlist", "Loading playlist source")
         if playlist is None:
             self.left_panel.show_loading_state(
@@ -458,12 +502,15 @@ class MainWindow(QMainWindow):
     def _end_load(self) -> None:
         self._load = None
         self.loading_overlay.hide()
+        self.right_panel.player_widget.set_video_covered(False)
         self._set_main_interaction_enabled(True)
 
     def _abandon_load(self, title: str, detail: str, chip: str) -> None:
         """After a failed or cancelled load, show what was there before, or why there is nothing."""
         self._clear_pending_channel()
         self._end_load()
+        if self._list_is_stale:
+            self._drop_stale_list()
         playlist = self._current_playlist()
         if playlist:
             self._show_playlist_chip(playlist)
@@ -476,6 +523,15 @@ class MainWindow(QMainWindow):
 
     def _on_playlist_loading_cancelled(self) -> None:
         self._abandon_load("Playlist load cancelled", "Select a playlist source to try again.", "Load cancelled")
+
+    def _drop_stale_list(self) -> None:
+        """Clear the channels of the old address: what is starred or played must belong to the library."""
+        self._list_is_stale = False
+        self.playlist_controller.unload_current_playlist()
+        self._release_current_channel()
+        self.left_panel.cancel_channel_population()
+        self.left_panel.channel_list.clear_channels()
+        self.right_panel.set_source_context("")
 
     def _show_playlist_chip(self, playlist: Playlist) -> None:
         name = playlist.source_reference.display_label() if playlist.source_reference else playlist.name
@@ -500,6 +556,10 @@ class MainWindow(QMainWindow):
             # The address or password in the stream URL may have changed.
             url = stream_url_rebinder(before.normalized_xtream(), reference.normalized_xtream())(url)
         found = playlist.find_channel(url, channel.name, channel.group)
+        if found is None:
+            # A playlist at a new address or with a new password lists the channel under a new URL.
+            namesakes = [c for c in playlist.channels if (c.name, c.group) == (channel.name, channel.group)]
+            found = namesakes[0] if len(namesakes) == 1 else None
         return found or replace(channel, url=url, playlist_path=playlist.source_path)
 
     def _on_playlist_loaded(self, playlist: Playlist) -> None:
@@ -508,9 +568,18 @@ class MainWindow(QMainWindow):
             playlist.source_path,
             replaced.source_identity if replaced else playlist.source_path,
         )
+        self._list_is_stale = False
         if self._current_channel:
             if same_source:
+                before_url = self._current_channel.url
                 self._current_channel = self._carry_over_channel(self._current_channel, playlist)
+                source = _header_source(self._current_channel, playlist, playlist.source_path)
+                self.right_panel.player_widget.update_source(
+                    before_url,
+                    self._current_channel.url,
+                    user_agent=source.http_user_agent,
+                    referrer=source.http_referrer,
+                )
             else:
                 self._release_current_channel()
         # A guide still downloading for another source must not replace this one's.
@@ -599,6 +668,10 @@ class MainWindow(QMainWindow):
         self._clear_pending_channel()
         if channel:
             self._play_channel(channel)
+        else:
+            self.show_notification(
+                "That channel is no longer listed by this source. Pick another one.", NotificationType.WARNING
+            )
 
     def _on_epg_loading_started(self) -> None:
         self._set_status_chip(self.epg_status_label, "EPG: loading...", "warning")
@@ -632,7 +705,7 @@ class MainWindow(QMainWindow):
             logger.warning("Could not refresh the guide: %s", exc)
 
     def _on_epg_loaded(self) -> None:
-        loaded_at = datetime.now().strftime(_EPG_LOADED_AT_FORMAT)
+        loaded_at = datetime.now().strftime(LOADED_AT_FORMAT)
         if self.epg_controller.last_loaded_xtream_identity:
             self.settings_controller.save_settings(
                 {
@@ -698,7 +771,11 @@ class MainWindow(QMainWindow):
             return
 
         if channel.playlist_path and channel.playlist_path != self._active_playlist_path:
-            reference = self.playlist_controller.get_saved_playlist_by_identity(channel.playlist_path)
+            reference = self._read(
+                partial(self.playlist_controller.get_saved_playlist_by_identity, channel.playlist_path),
+                None,
+                "playlist library",
+            )
             logger.info("Channel %.80r belongs to another source; switching playlists first", channel.name)
             self._clear_pending_channel()
             if reference is None:
@@ -738,11 +815,7 @@ class MainWindow(QMainWindow):
 
     def _start_player(self, channel: Channel) -> None:
         # Favorites and history rows do not store the HTTP headers; the loaded playlist has them.
-        source = channel
-        if not (channel.http_user_agent or channel.http_referrer):
-            playlist = self._current_playlist()
-            if playlist and channel.playlist_path in ("", self._active_playlist_path):
-                source = playlist.get_channel_by_url(channel.url) or channel
+        source = _header_source(channel, self._current_playlist(), self._active_playlist_path)
         self.right_panel.player_widget.play(
             channel.url, user_agent=source.http_user_agent, referrer=source.http_referrer
         )
@@ -758,11 +831,16 @@ class MainWindow(QMainWindow):
         return None
 
     def _update_epg(self, channel_id: str) -> Program | None:
-        program = self.epg_controller.get_current_program(channel_id)
-        upcoming = self.epg_controller.get_upcoming_programs(channel_id)
+        program, upcoming, has_guide = None, [], False
+        try:
+            program = self.epg_controller.get_current_program(channel_id)
+            upcoming = self.epg_controller.get_upcoming_programs(channel_id)
+            has_guide = bool(program or upcoming) or self.epg_controller.has_guide()
+        except RepositoryError as exc:
+            logger.warning("Could not read the guide: %s", exc)
         epg_widget = self.right_panel.epg_widget
         if not program and not upcoming:
-            if not self.epg_controller.has_guide():
+            if not has_guide:
                 epg_widget.set_empty_state(
                     "No guide loaded",
                     "Load an XMLTV guide from the EPG menu or the header field.",
@@ -788,8 +866,7 @@ class MainWindow(QMainWindow):
             return
 
         self.right_panel.favorite_button.setEnabled(True)
-        is_favorite = self.favorites_controller.is_favorite(self._current_channel)
-        self.right_panel.set_favorite(is_favorite)
+        self.right_panel.set_favorite(self._is_favorite(self._current_channel))
 
     def _on_play_button(self) -> None:
         highlighted = self.left_panel.current_list().highlighted_channel()
@@ -867,7 +944,7 @@ class MainWindow(QMainWindow):
             self._toggle_favorite(self._current_channel)
 
     def _toggle_favorite(self, channel: Channel) -> None:
-        changed = self.favorites_controller.toggle(channel)
+        changed = self._read(partial(self.favorites_controller.toggle, channel), False, "favorites")
         self._refresh_favorite_button()
         if changed:
             self.show_notification("Favorites updated", NotificationType.SUCCESS)
@@ -883,7 +960,7 @@ class MainWindow(QMainWindow):
 
         if channel is not None:
             add("Play", partial(self._on_channel_selected, channel))
-            favorite = self.favorites_controller.is_favorite(channel)
+            favorite = self._is_favorite(channel)
             add("Remove from favorites" if favorite else "Add to favorites", partial(self._toggle_favorite, channel))
             # Source identities start with their type, so this holds for removed sources too.
             xtream = (channel.playlist_path or self._active_playlist_path).startswith("xtream::")
@@ -973,28 +1050,29 @@ class MainWindow(QMainWindow):
         dialog.set_active_playlist(self._active_playlist_path)
         chosen: list[PlaylistReference] = []
         dialog.playlist_selected.connect(chosen.append)
-        before = self._active_xtream_source()
         dialog.exec()
         if chosen:
             self._on_playlist_selected_from_manager(chosen[0])
             return
-        after = self._active_xtream_source()
-        if before and after and before.normalized_xtream() != after.normalized_xtream():
-            # The loaded channels still hold the old account's addresses.
-            self._on_playlist_selected_from_manager(after)
+        if self._list_is_stale:
+            # The loaded channels still hold the old addresses.
+            active = self._saved_active_source()
+            if active:
+                self._on_playlist_selected_from_manager(active)
 
-    def _active_xtream_source(self) -> PlaylistReference | None:
-        try:
-            reference = self.playlist_controller.get_saved_playlist_by_identity(self._active_playlist_path)
-        except RepositoryError:
-            return None
-        return reference if reference and reference.source_type == PlaylistSourceType.XTREAM else None
+    def _saved_active_source(self) -> PlaylistReference | None:
+        return self._read(
+            partial(self.playlist_controller.get_saved_playlist_by_identity, self._active_playlist_path),
+            None,
+            "playlist library",
+        )
 
     def _save_playlists_from_dialog(
         self,
         playlists: list[PlaylistReference],
         previous_identities: dict[str, str],
     ) -> bool:
+        before = self._saved_active_source()
         active = self.playlist_controller.import_playlists(
             playlists,
             active_playlist_path=self._active_playlist_path,
@@ -1003,6 +1081,12 @@ class MainWindow(QMainWindow):
         if active is None:
             return False
         self._active_playlist_path = active
+        after = next((item for item in playlists if item.source_identity == active), None)
+        if before and after and _connection(before) != _connection(after):
+            self._list_is_stale = True
+            # Kept channels of the old address could be played and saved again.
+            self._previous_channel = self._last_played = None
+            self._zap_key, self._recent_walk = None, []
         # Saving may have moved or deleted data and settings behind the caches.
         self.settings_controller.reload()
         self._refresh_favorites()
@@ -1064,6 +1148,7 @@ class MainWindow(QMainWindow):
         reference = playlist.source_reference if playlist else None
         if reference is None:
             return
+        self.settings_controller.reload()  # a guide save writes its owner itself
         if self.settings_controller.get_setting("last_epg_path", "") or self.settings_controller.get_setting(
             "last_epg_url", ""
         ):
@@ -1080,12 +1165,13 @@ class MainWindow(QMainWindow):
     def _epg_cache_is_fresh(self) -> bool:
         loaded_at = self.settings_controller.get_setting("last_epg_loaded_at", "")
         try:
-            loaded = datetime.strptime(loaded_at, _EPG_LOADED_AT_FORMAT)
+            loaded = datetime.strptime(loaded_at, LOADED_AT_FORMAT)
         except ValueError:
             return False
         return datetime.now() - loaded < _PROVIDER_EPG_REFRESH_INTERVAL
 
     def _update_epg_status_label(self) -> None:
+        self.settings_controller.reload()  # a guide save writes its owner itself
         loaded_at = self.settings_controller.get_setting("last_epg_loaded_at", "")
         owner = self.settings_controller.get_setting("last_epg_xtream_identity", "")
         playlist = self._current_playlist()
@@ -1243,6 +1329,7 @@ class MainWindow(QMainWindow):
             current = self._current_channel_key()
             recent = self.history_controller.get_recent_channels(limit=2)
             previous = next((c for c in recent if c.identity_key() != current), None)
+
         if previous is None:
             self.show_notification("No previous channel yet. Play another channel first.", NotificationType.INFO)
             return
@@ -1273,10 +1360,11 @@ class MainWindow(QMainWindow):
             "window_geometry": self.saveGeometry().toBase64().data().decode("ascii"),
             "is_muted": is_muted,
             "active_tab_index": self.left_panel.tabs.currentIndex(),
-            "selected_category": self._selected_category(),
             "search_text": self.left_panel.search_bar.text(),
             "left_panel_visible": self.left_panel.isVisible(),
         }
+        if self._current_playlist():  # without one the combo only offers "All"
+            snapshot["selected_category"] = self._selected_category()
         sizes = tuple(self.splitter.sizes())
         if all(sizes):  # a hidden panel reports 0; keep the last usable split
             snapshot["splitter_sizes"] = sizes
@@ -1311,6 +1399,10 @@ class MainWindow(QMainWindow):
             action.setEnabled(enabled)
 
     def _on_loading_cancel_requested(self) -> None:
+        if self._load is not None and self._load.rendering:
+            # The source is already on screen: only the wait is left to end.
+            self._clear_pending_channel()
+            self._on_playlist_render_complete()
         self.playlist_controller.cancel_by_user()
         self.epg_controller.cancel_loading(emit_signal=True)
 
@@ -1330,11 +1422,19 @@ class MainWindow(QMainWindow):
             self._end_load()
             return
 
-        self._persist_playlist_state(playlist)
-        self._refresh_favorites(refresh_channels=False)
-        self._refresh_recent_channels()
-        self._restore_pending_channel(playlist)
-        self._end_load()
+        try:
+            self._persist_playlist_state(playlist)
+            self._refresh_favorites(refresh_channels=False)
+            self._refresh_recent_channels()
+            self._restore_pending_channel(playlist)
+        except RepositoryError as exc:
+            logger.warning("Could not finish loading the playlist: %s", exc)
+            self._show_error(
+                "The channels are loaded, but your saved data could not be updated. "
+                "Check free disk space, then load the source again."
+            )
+        finally:
+            self._end_load()  # whatever happened, the window must become usable again
         self._show_playlist_chip(playlist)
         if self._current_channel:
             self._update_epg(self._current_channel.epg_id)

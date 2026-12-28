@@ -2,7 +2,7 @@ import logging
 import sqlite3
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError
 from datetime import UTC, datetime
 from itertools import batched
@@ -28,9 +28,11 @@ class EPGRepository:
         programs_by_channel: dict[str, list[Program]],
         *,
         cancel_callback: Callable[[], bool] | None = None,
+        settings: Mapping[str, str] | None = None,
     ) -> None:
         """Replace the guide cache: fill a staging table, then swap it in at once.
 
+        ``settings`` describe the new guide and are written in the same transaction as the swap.
         Rows are committed in short steps so other writers are not held up, and
         readers see the previous guide until the swap. Cancellation (checked
         between steps and before the swap) or a failure drops the staging table.
@@ -69,7 +71,7 @@ class EPGRepository:
                         with self.db.bulk_step(conn):
                             conn.executemany(insert, chunk)
                         time.sleep(SAVE_PAUSE_SECONDS)
-                    self._swap(conn, staging, cancel_callback)
+                    self._swap(conn, staging, cancel_callback, settings or {})
                 except CancelledError as exc:
                     # Re-raised outside, so a cancel is not logged as a database error.
                     cancelled = exc
@@ -88,12 +90,14 @@ class EPGRepository:
         conn: sqlite3.Connection,
         staging: str,
         cancel_callback: Callable[[], bool] | None,
+        settings: Mapping[str, str],
     ) -> None:
         with self.db.bulk_step(conn):
             # Checked while holding the write lock, so a superseded save cannot replace a newer guide.
             self._ensure_not_cancelled(cancel_callback)
             conn.execute("DROP TABLE epg_data")
             conn.execute(f"ALTER TABLE {staging} RENAME TO epg_data")
+            conn.executemany("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", list(settings.items()))
 
     def _drop_staging(self, conn: sqlite3.Connection, staging: str) -> None:
         try:

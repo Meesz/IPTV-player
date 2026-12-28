@@ -640,3 +640,39 @@ def test_legacy_guide_setting_is_used_when_the_current_one_is_empty(tmp_path, cu
     assert getattr(service.settings, field) == value
     assert repository.get_setting(legacy) == value
     assert repository.get_setting(current) == value
+
+
+def test_a_guide_cancelled_too_late_is_still_labelled_with_its_source(tmp_path, monkeypatch):
+    db = SQLiteConnection(db_path=tmp_path / "epg.sqlite")
+    repository = EPGRepository(db)
+    service = EPGService(repository)
+    settings = SettingsRepository(db)
+    settings.save_setting("last_epg_xtream_identity", "url::a")
+    swapped: list[bool] = []
+    swap = repository._swap
+
+    def swap_then_cancel(*args):
+        swap(*args)
+        swapped.append(True)
+
+    monkeypatch.setattr(repository, "_swap", swap_then_cancel)
+    guide = tmp_path / "guide.xml"
+    guide.write_text(
+        '<tv><channel id="b"><display-name>B</display-name></channel>'
+        '<programme channel="b" start="20260401100000 +0000" stop="20260401110000 +0000">'
+        "<title>From B</title></programme></tv>",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(CancelledError):
+        service._load(
+            str(guide),
+            "guide",
+            progress_callback=None,
+            cancel_callback=lambda: bool(swapped),
+            owner="url::b",
+        )
+
+    assert settings.get_setting("last_epg_xtream_identity") == "url::b"
+    assert settings.get_setting("last_epg_loaded_at")
+    assert service.get_program_for_channel("b", _NOW).title == "From B"

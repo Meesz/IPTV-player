@@ -341,18 +341,22 @@ def test_details_follow_the_selection_after_removal(qapp, tmp_path, monkeypatch)
     assert dialog.select_button.isEnabled()
 
 
-def test_the_active_playlist_cannot_be_removed_or_repointed(qapp, tmp_path, monkeypatch):
+def test_the_active_playlist_can_be_repointed_but_not_removed(qapp, tmp_path, monkeypatch):
     library = Library(tmp_path, _url("A", A))
     dialog = library.dialog(active=_id(A))
     warnings: list[str] = []
     monkeypatch.setattr(QMessageBox, "warning", lambda _parent, _title, text: warnings.append(text))
     dialog.playlist_list.setCurrentRow(0)
 
-    dialog._remove_playlist()
     _edit_url(monkeypatch, dialog, "A", B)
 
-    assert len(warnings) == 2
-    assert _entry(dialog, "A").path == A
+    assert _entry(dialog, "A").path == B
+    assert "reloaded" in dialog.feedback_label.text()
+    assert "ACTIVE" in dialog.playlist_list.currentItem().text()
+    dialog._remove_playlist()
+    assert len(warnings) == 1
+    dialog.done(QDialog.DialogCode.Accepted)
+    assert library.favorite_owners() == {"A": _id(B)}
 
 
 @pytest.mark.parametrize(

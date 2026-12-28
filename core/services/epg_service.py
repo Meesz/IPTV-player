@@ -14,6 +14,9 @@ from infra.parsers.epg_parser import EPGParser
 
 logger = logging.getLogger(__name__)
 
+# How the "last_epg_loaded_at" setting is written.
+LOADED_AT_FORMAT = "%Y-%m-%d %H:%M"
+
 
 class EPGService:
     def __init__(self, repository: EPGRepository):
@@ -37,8 +40,12 @@ class EPGService:
         *,
         progress_callback: Callable[[str], None] | None,
         cancel_callback: Callable[[], bool] | None,
+        owner: str = "",
     ) -> None:
-        """Load the file at ``path``; messages call it ``source`` (never a temporary path)."""
+        """Load the file at ``path``; messages call it ``source`` (never a temporary path).
+
+        ``owner`` is the identity of the source offering the guide, "" for one the user chose.
+        """
         path_obj = Path(path)
         if not path_obj.exists():
             raise FileNotFoundError(f"EPG file not found: {path}")
@@ -64,11 +71,18 @@ class EPGService:
             self.repository.save_all(
                 {key: epg.programs for key, epg in parsed_channels.items()},
                 cancel_callback=cancel_callback,
+                # Saved with the guide, so a cancel that comes too late cannot mislabel it.
+                settings={
+                    "last_epg_xtream_identity": owner,
+                    "last_epg_loaded_at": datetime.now().strftime(LOADED_AT_FORMAT),
+                },
             )
         except RepositoryError:
             logger.error("Failed to persist EPG data for %s", source)
             raise
-        self._ensure_not_cancelled(cancel_callback)
+        if cancel_callback is not None and cancel_callback():
+            self._channels = {}  # the cache was replaced all the same, so read the guide from there
+            raise CancelledError("EPG load cancelled")
         self._channels = parsed_channels
         self._last_warnings = warnings
 
@@ -100,6 +114,7 @@ class EPGService:
                     redact_url(url),
                     progress_callback=progress_callback,
                     cancel_callback=cancel_callback,
+                    owner=source_identity or "",
                 )
         except (CancelledError, NetworkError, ParsingError, ValidationError):
             raise

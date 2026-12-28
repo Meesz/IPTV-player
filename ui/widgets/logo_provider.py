@@ -7,13 +7,12 @@ from collections import OrderedDict
 from collections.abc import Hashable, Sequence
 from dataclasses import dataclass
 from functools import partial
-from pathlib import Path
 
 from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QImageReader, QPainter, QPainterPath, QPixmap
 from PyQt6.QtNetwork import QHostInfo, QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
-from core.address_rule import check_address, may_read_file
+from core.address_rule import check_address, readable_file
 from core.bounded_download import is_http_url
 
 LOGO_SIDE = 30  # logical pixels of a logo inside its tile
@@ -221,14 +220,14 @@ class ChannelLogoProvider(QObject):
         self._start(_Job(job.key, url.toString(), job.redirects + 1, job.deadline))
 
     def _load_file(self, key: _Key) -> None:
-        if not may_read_file(*key):
+        path = readable_file(*key)
+        if path is None:
             self._fail(key, _LASTING_RETRY_SECONDS)
             return
         try:
-            path = Path(key[0]).expanduser()
             # Only regular files: reading a device or a pipe would block the UI.
             found = path.is_file()
-        except (OSError, RuntimeError, ValueError):  # "~nosuchuser", embedded NUL
+        except (OSError, ValueError):  # embedded NUL
             found = False
         self._store(key, self._decode(QImageReader(str(path))) if found else None)
 

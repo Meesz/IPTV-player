@@ -486,9 +486,14 @@ class PlaylistManagerDialog(QDialog):
             last_status=metadata.last_status,
             last_error=metadata.last_error,
         )
+        message = "Playlist updated."
+        if self._is_active(item):
+            self._active_playlist_path = playlist.source_identity  # still the one in use
+            if _connection(playlist) != _connection(before):
+                message = "Playlist updated. It is reloaded when you close this window, unless you load another."
         item.setData(Qt.ItemDataRole.UserRole, playlist)
         item.setText(self._item_title(playlist))
-        self._set_feedback("ready", "Playlist updated.")
+        self._set_feedback("ready", message)
         self._set_details(playlist)
 
     def _show_context_menu(self, position) -> None:
@@ -629,10 +634,6 @@ class PlaylistManagerDialog(QDialog):
 
     def _conflict(self, playlist: PlaylistReference, edited: QListWidgetItem | None) -> str:
         """Why ``playlist`` cannot replace ``edited`` (or be added), or ""."""
-        if edited is not None and self._is_active(edited):
-            current = edited.data(Qt.ItemDataRole.UserRole)
-            if playlist.identity_key() != current.identity_key():
-                return "This playlist is in use, so its source cannot be changed. Load another playlist first."
         for item in self._items():
             data = item.data(Qt.ItemDataRole.UserRole)
             if item is not edited and data.identity_key() == playlist.identity_key():

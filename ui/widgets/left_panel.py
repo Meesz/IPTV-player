@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
 
@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core.models import Channel, Program
+from core.redaction import redact_url
 from ui.widgets.channel_list_view import ChannelListView
 from ui.widgets.logo_provider import ChannelLogoProvider
 from ui.widgets.search_bar import SearchBar
@@ -38,6 +39,16 @@ _EMPTY_FAVORITES_TITLE = "No favorite channels"
 _EMPTY_FAVORITES_DETAIL = "Use the Favorite control while watching a channel to pin it here."
 _EMPTY_RECENT_TITLE = "Nothing played recently"
 _EMPTY_RECENT_DETAIL = "Recently watched channels will appear here after playback starts."
+
+
+def _unsaved_source(identity: str) -> str:
+    """What to call a source that is not in the library, without the secrets its address may hold."""
+    kind, separator, rest = identity.partition("::")
+    if kind == "file":
+        return Path(rest).name
+    if kind == "xtream":
+        return rest  # server, user and output: the identity never holds the password
+    return redact_url(rest if separator else identity) or "active"
 
 
 class CollectionStateWidget(QFrame):
@@ -309,8 +320,13 @@ class LeftPanel(QFrame):
         current_programs: dict[str, Program] | None = None,
         show_now_playing: bool = True,
         current_channel_key: tuple[str, str] | None = None,
+        source_names: Mapping[str, str] | None = None,
     ) -> None:
-        meta_suffixes = {i: f"Source {Path(ch.playlist_path or 'active').name}" for i, ch in enumerate(channels)}
+        names = source_names or {}
+        meta_suffixes = {
+            i: f"Source {names.get(ch.playlist_path) or _unsaved_source(ch.playlist_path)}"
+            for i, ch in enumerate(channels)
+        }
         self.favorites_list.channel_model.sync_channels(
             channels,
             favorite_keys={channel.identity_key() for channel in channels},

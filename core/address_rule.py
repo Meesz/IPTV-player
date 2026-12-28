@@ -8,10 +8,10 @@ Addresses the user typed are not checked at all. DNS rebinding is deliberately n
 from __future__ import annotations
 
 import ipaddress
-import os
 import re
 import socket
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -70,8 +70,10 @@ def resolve_host(host: str) -> list[str]:
     return [str(entry[4][0]) for entry in found]
 
 
-# NAT64 (RFC 6052, 8215) and the old IPv4-compatible form: the IPv4 address is in the last 32 bits
-_EMBEDDING_NETWORKS = tuple(map(ipaddress.IPv6Network, ("64:ff9b::/96", "64:ff9b:1::/48", "::/96")))
+# NAT64 (RFC 6052) and the old IPv4-compatible form: the IPv4 address is in the last 32 bits
+_EMBEDDING_NETWORKS = tuple(map(ipaddress.IPv6Network, ("64:ff9b::/96", "::/96")))
+# NAT64 for local use (RFC 8215): where the IPv4 address sits depends on the network, so it cannot be judged
+_LOCAL_NAT64 = ipaddress.IPv6Network("64:ff9b:1::/48")
 
 
 def _embedded_ipv4(ip: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
@@ -88,25 +90,31 @@ def is_public(address: str) -> bool:
     except ValueError:
         return False
     if isinstance(ip, ipaddress.IPv6Address):
-        if ip.is_site_local:
+        if ip.is_site_local or ip in _LOCAL_NAT64:
             return False
         ip = _embedded_ipv4(ip) or ip
     return ip.is_global and not ip.is_multicast
 
 
-def may_read_file(path: str, source_identity: str) -> bool:
-    """Whether the source may make the app open the local ``path``; decided without touching the disk.
+def readable_file(path: str, source_identity: str) -> Path | None:
+    """The local file the source may make the app open as ``path``, or None; decided without touching the disk.
 
     Only local playlists may, and never a network path: opening \\\\host\\share signs in to that host.
+    Open only the returned object: it is what was judged.
     """
     if not source_identity.startswith("file::"):
-        return False
+        return None
     try:
-        forms = (path, os.path.expanduser(path))  # the home directory may itself be a share
-    except ValueError:  # "~" followed by a NUL
-        return False
-    # "\??\UNC\host\share" is the NT spelling of the same thing
-    return not any(form.replace("\\", "/").startswith(("//", "/??/")) for form in forms)
+        target = Path(path).expanduser()  # the home directory may itself be a share
+    except (OSError, RuntimeError, ValueError):  # "~nosuchuser", "~" followed by a NUL
+        return None
+    # Path drops "." and repeated separators, which can turn a harmless-looking text into a share.
+    for form in (path, str(target)):
+        parts = form.replace("\\", "/")
+        # "\??\UNC\host\share" is the NT spelling of "\\host\share"
+        if parts.startswith("//") or "??" in parts.split("/"):
+            return None
+    return target
 
 
 def _source_host(source_identity: str) -> str:

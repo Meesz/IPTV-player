@@ -31,6 +31,7 @@ from infra.providers.xtream_client import XtreamAuth, XtreamClient
 from ui.controllers.epg_controller import EPGController
 from ui.widgets.notification import NotificationType
 from ui.widgets.player_widget import PlayerWidget
+from ui.windows import main_window as main_window_module
 from ui.windows.main_window import MainWindow
 
 M3U = """#EXTM3U
@@ -1431,3 +1432,279 @@ def test_result_count_and_clear_filters(zap_window):
     assert panel.category_combo.currentIndex() == 0
     assert panel.channel_list.channel_model.rowCount() == 4
     assert panel.count_label.text() == "4 channels"
+
+
+# --- load endings, changed sources and messages ---------------------------------------------
+
+
+def _fail_read(*_args, **_kwargs):
+    raise RepositoryError("disk I/O error")
+
+
+@pytest.fixture
+def toasts(monkeypatch) -> list[str]:
+    shown: list[str] = []
+    monkeypatch.setattr(MainWindow, "show_notification", lambda self, message, *_a, **_k: shown.append(message))
+    return shown
+
+
+@pytest.mark.parametrize("broken", ["get_favorites", "is_favorite"])
+def test_a_broken_favorites_read_still_shows_the_channels(
+    qapp, make_window, db_path, playlist_file, monkeypatch, toasts, broken
+):
+    window = make_window(db_path)
+    monkeypatch.setattr(window.favorites_controller.service, broken, _fail_read)
+
+    window.playlist_controller.load_playlist(str(playlist_file))
+    _pump_until(qapp, lambda: window._load is None)
+    _activate_first_channel(qapp, window)
+
+    assert window.left_panel.isEnabled()
+    assert window.loading_overlay.isHidden()
+    assert window.left_panel.channel_list.channel_model.rowCount() == 2
+    assert any("favorites" in message for message in toasts)
+
+
+def test_a_load_ends_when_its_state_cannot_be_read(qapp, make_window, db_path, playlist_file, monkeypatch, toasts):
+    window = make_window(db_path)
+    monkeypatch.setattr(window.playlist_controller.service, "get_saved_playlist_by_identity", _fail_read)
+
+    window.playlist_controller.load_playlist(str(playlist_file))
+    _pump_until(qapp, window.left_panel.isEnabled)
+
+    assert window._load is None
+    assert window.loading_overlay.isHidden()
+    assert window.playlist_status_label.text().endswith("2 ch")
+    assert any("could not" in message.lower() for message in toasts)
+
+
+def test_cancel_ends_a_load_that_is_rendering(qapp, loaded_window, held, other_playlist_file):
+    window = loaded_window
+    window.playlist_controller.load_playlist(_file_source(other_playlist_file))
+    held.run_next()
+    assert window._load is not None
+    assert window._load.rendering
+
+    window._on_loading_cancel_requested()
+
+    assert window._load is None
+    assert window.left_panel.isEnabled()
+    assert window.loading_overlay.isHidden()
+
+
+def test_a_channel_its_source_no_longer_lists_is_reported(qapp, loaded_window, other_playlist_file, toasts):
+    window = loaded_window
+    channel = _activate_first_channel(qapp, window)
+    window.playlist_controller.load_playlist(_file_source(other_playlist_file))
+    _pump_until(qapp, lambda: window._load is None)
+    toasts.clear()
+
+    window.left_panel.recent_list.channel_activated.emit(replace(channel, url="http://streams.example/gone"))
+    _pump_until(qapp, lambda: window._load is None)
+
+    assert any("no longer listed" in message for message in toasts)
+
+
+def test_closing_with_no_playlist_keeps_the_saved_category(make_window, db_path):
+    SettingsRepository(SQLiteConnection(db_path=db_path)).save_setting("selected_category", "group::Sports")
+    window = make_window(db_path)
+
+    window.close()
+
+    assert _reload_settings(db_path).settings.selected_category == "group::Sports"
+
+
+def test_a_failed_refresh_after_saving_the_library_still_counts_as_saved(loaded_window, monkeypatch, toasts):
+    window = loaded_window
+    monkeypatch.setattr(window.favorites_controller.service, "get_favorites", _fail_read)
+    library = window.playlist_controller.get_saved_playlists()
+
+    assert window._save_playlists_from_dialog(library, {}) is True
+
+
+def test_favorites_of_a_url_source_show_its_name_not_its_address(loaded_window):
+    window = loaded_window
+    url = "http://lists.example/get.php?username=ann&password=hunter2"
+    window.playlist_controller.save_playlist_reference(
+        PlaylistReference(name="My provider", path=url, source_type=PlaylistSourceType.URL)
+    )
+    for identity in (f"url::{url}", f"url::{url}x"):
+        window.favorites_controller.add_favorite(Channel(name=identity, url=NEWS_URL, playlist_path=identity))
+
+    model = window.left_panel.favorites_list.channel_model
+    texts = " ".join(str(model.index(row).data(model.MetaRole)) for row in range(model.rowCount()))
+
+    assert "Source My provider" in texts
+    assert "hunter2" not in texts
+
+
+def test_each_of_two_entries_sharing_a_url_is_played_with_its_own_headers(loaded_window, monkeypatch):
+    window = loaded_window
+    sent: list[str] = []
+    monkeypatch.setattr(PlayerWidget, "play", lambda self, url, **kwargs: sent.append(kwargs["user_agent"]))
+    playlist = window.playlist_controller.get_current_playlist()
+    path = playlist.source_path
+    plain = Channel(name="Plain", url="http://streams.example/x", playlist_path=path)
+    agent = Channel(name="Agent", url=plain.url, playlist_path=path, http_user_agent="UA/1")
+    twins = Playlist(source_path=path, channels=[plain, agent])
+    window.playlist_controller.service.set_current_playlist(twins)
+
+    window._start_player(plain)
+    window._start_player(replace(agent, http_user_agent=""))  # a favorite has no headers
+
+    assert sent == ["", "UA/1"]
+
+
+def _manage(monkeypatch, window: MainWindow, act) -> None:
+    """Run ``act`` on the Playlist Manager instead of showing it, then close it."""
+
+    def exec_(dialog):
+        act(dialog)
+        if dialog.result() == 0 and not dialog.playlist_list.signalsBlocked():
+            dialog.done(1)
+        return 1
+
+    monkeypatch.setattr(main_window_module.PlaylistManagerDialog, "exec", exec_)
+    window._open_playlist_manager()
+
+
+def _item(dialog, identity: str):
+    items = (dialog.playlist_list.item(row) for row in range(dialog.playlist_list.count()))
+    return next(i for i in items if i.data(Qt.ItemDataRole.UserRole).source_identity == identity)
+
+
+def _repoint(dialog, identity: str, path: Path) -> None:
+    item = _item(dialog, identity)
+    dialog._apply_edit(item, replace(item.data(Qt.ItemDataRole.UserRole), path=str(path)))
+
+
+def _library_holds_all_saved_data(window: MainWindow, db_path: Path) -> None:
+    db = SQLiteConnection(db_path=db_path)
+    library = {r.source_identity for r in PlaylistRepository(db).get_playlists()}
+    saved = FavoritesRepository(db).get_favorites() + HistoryRepository(db).get_recent_channels(limit=50)
+    assert {channel.playlist_path for channel in saved} <= library
+
+
+@pytest.fixture
+def moved_file(tmp_path) -> Path:
+    path = tmp_path / "moved.m3u"
+    path.write_text(M3U, encoding="utf-8")
+    return path
+
+
+def test_the_active_source_can_be_moved_and_is_reloaded(qapp, loaded_window, moved_file, db_path, monkeypatch):
+    window = loaded_window
+    channel = _activate_first_channel(qapp, window)
+    window._toggle_favorite(channel)
+    old = window._active_playlist_path
+
+    _manage(monkeypatch, window, lambda dialog: _repoint(dialog, old, moved_file))
+    _pump_until(qapp, lambda: window._load is None)
+
+    moved = _file_source(moved_file).source_identity
+    assert window._active_playlist_path == moved
+    assert window.playlist_controller.get_current_playlist().source_path == moved
+    assert window._current_channel.playlist_path == moved
+    assert window.favorites_controller.is_favorite(window._current_channel)
+    _library_holds_all_saved_data(window, db_path)
+
+
+@pytest.mark.parametrize("ending", ["fails", "is cancelled", "another source fails"])
+def test_a_list_that_no_longer_matches_its_source_is_dropped(
+    qapp, loaded_window, moved_file, db_path, tmp_path, monkeypatch, ending
+):
+    window = loaded_window
+    channel = _activate_first_channel(qapp, window)
+    window._toggle_favorite(channel)
+    other = tmp_path / "broken.m3u"
+    other.write_text("#EXTM3U\n#EXTINF:-1,X\nhttp://streams.example/x\n", encoding="utf-8")
+    window.playlist_controller.save_playlist_reference(_file_source(other))
+    old = window._active_playlist_path
+    pool = _HoldPool()
+    window.playlist_controller._thread_pool = pool
+
+    def act(dialog):
+        _repoint(dialog, old, moved_file)
+        if ending == "another source fails":
+            dialog.playlist_list.setCurrentItem(_item(dialog, _file_source(other).source_identity))
+            dialog._select_playlist()
+
+    _manage(monkeypatch, window, act)
+    if ending == "is cancelled":
+        window._on_loading_cancel_requested()
+    else:
+        (other if ending == "another source fails" else moved_file).unlink()
+    pool.run_next()
+    _pump_until(qapp, lambda: window._load is None)
+
+    assert window.playlist_controller.get_current_playlist() is None
+    assert window.left_panel.channel_list.channel_model.rowCount() == 0
+    assert window._current_channel is None
+    assert window._previous_channel is None
+    assert "Playlist" in _playlist_state_text(window)
+    assert not window.right_panel.favorite_button.isEnabled()
+    _library_holds_all_saved_data(window, db_path)
+
+
+def test_a_new_password_reaches_later_attempts_of_the_running_stream(qapp, make_window, db_path, monkeypatch):
+    def reference(password):
+        return PlaylistReference(
+            name="Provider",
+            source_type=PlaylistSourceType.XTREAM,
+            xtream=XtreamCredentials("http://host.example", "ann", password),
+        )
+
+    monkeypatch.setattr(XtreamClient, "validate_credentials", lambda self, c, **_kwargs: XtreamAuth(c, {}))
+    monkeypatch.setattr(
+        XtreamClient,
+        "fetch_live_channels",
+        lambda self, c, **_kwargs: [Channel(name="One", url=f"{c.stream_url_prefix()}7.ts")],
+    )
+    monkeypatch.setattr(EPGService, "load_epg_from_url", lambda self, url, **_kwargs: None)
+    window = make_window(db_path)
+    window.epg_controller._thread_pool = _SyncPool()
+    window.playlist_controller.save_playlist_reference(reference("old-pw"))
+    window.playlist_controller.load_playlist(reference("old-pw"))
+    _wait_for_render(qapp, window)
+    channel = _activate_first_channel(qapp, window)
+    player = window.right_panel.player_widget
+    player.current_url = channel.url
+
+    def change_password(dialog):
+        item = _item(dialog, reference("old-pw").source_identity)
+        dialog._apply_edit(item, reference("new-pw"))
+
+    _manage(monkeypatch, window, change_password)
+    _pump_until(qapp, lambda: window._load is None)
+
+    assert player.current_url == "http://host.example/live/ann/new-pw/7.ts"
+
+
+def test_the_video_is_covered_exactly_while_a_load_runs(loaded_window, held, other_playlist_file, monkeypatch):
+    window = loaded_window
+    covered: list[bool] = []
+    monkeypatch.setattr(window.right_panel.player_widget, "set_video_covered", covered.append)
+
+    window.playlist_controller.load_playlist(_file_source(other_playlist_file))
+    assert covered == [True]
+    window._on_loading_cancel_requested()
+
+    assert covered == [True, False]
+
+
+def test_nothing_beside_the_video_gets_a_native_window(qapp):
+    """A native sibling of the video surface would take the clicks meant for the loading card."""
+    attribute = Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings
+    before = QApplication.testAttribute(attribute)
+    QApplication.setAttribute(attribute, False)
+    try:
+        window = app_main.create_window()
+        window.show()
+        qapp.processEvents()
+        player = window.right_panel.player_widget
+        player.video_surface.winId()
+
+        assert not player.message_surface.testAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+        window.close()
+    finally:
+        QApplication.setAttribute(attribute, before)

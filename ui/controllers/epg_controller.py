@@ -12,6 +12,7 @@ class EPGController(QObject):
     loading_progress = pyqtSignal(str)
     loading_cancelled = pyqtSignal()
     loading_finished = pyqtSignal()
+    stale_load_finished = pyqtSignal()  # a cancelled load ended; it may still have replaced the guide
 
     def __init__(self, service: EPGService):
         super().__init__()
@@ -140,6 +141,8 @@ class EPGController(QObject):
         if self._active_task_id == task_id:
             self._active_task_id = None
             self.loading_finished.emit()
+        elif task_id in self._cancelled_task_ids:
+            self.stale_load_finished.emit()
         self._cancelled_task_ids.discard(task_id)
 
     def _is_active_task(self, task_id: int) -> bool:

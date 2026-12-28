@@ -12,6 +12,7 @@ import struct
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import PureWindowsPath
 
 import pytest
 import requests
@@ -23,8 +24,8 @@ from PyQt6.QtTest import QTest
 from requests.adapters import HTTPAdapter
 from urllib3 import HTTPResponse
 
-from core import bounded_download
-from core.address_rule import BLOCKED_GUIDE_MESSAGE, check_address, is_public, may_read_file
+from core import address_rule, bounded_download
+from core.address_rule import BLOCKED_GUIDE_MESSAGE, check_address, is_public, readable_file
 from core.errors import NetworkError
 from core.models import Channel
 from core.services.epg_service import EPGService
@@ -287,7 +288,7 @@ def test_only_a_local_playlist_may_name_a_local_file(provider, tmp_path, monkeyp
     path = tmp_path / "logo.png"
     path.write_bytes(_png_bytes())
     touched: list[str] = []
-    monkeypatch.setattr(logo_module.Path, "is_file", lambda self: touched.append(str(self)) or True)
+    monkeypatch.setattr(address_rule.Path, "is_file", lambda self: touched.append(str(self)) or True)
 
     _want(provider, str(path), identity=identity)
 
@@ -309,13 +310,39 @@ def test_only_a_local_playlist_may_name_a_local_file(provider, tmp_path, monkeyp
 )
 def test_network_paths_are_refused_even_for_local_playlists(provider, monkeypatch, source):
     monkeypatch.setenv("HOME", "//host/share")
-    assert not may_read_file(source, FILE_SOURCE)
+    assert readable_file(source, FILE_SOURCE) is None
     touched: list[str] = []
-    monkeypatch.setattr(logo_module.Path, "is_file", lambda self: touched.append(str(self)) or False)
+    monkeypatch.setattr(address_rule.Path, "is_file", lambda self: touched.append(str(self)) or False)
 
     _want(provider, source)
 
     assert touched == []
+
+
+class _WindowsPath(PureWindowsPath):
+    def expanduser(self):
+        return self
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        r"\.\??\UNC\host\share\x.png",
+        "/.//??/UNC/host/share/x.png",
+        r"C:\logos\??\x.png",
+        r"\\host\share\x.png",
+    ],
+)
+def test_windows_paths_are_judged_as_they_are_opened(monkeypatch, source):
+    monkeypatch.setattr(address_rule, "Path", _WindowsPath)
+
+    assert readable_file(source, FILE_SOURCE) is None
+
+
+def test_a_local_logo_path_is_returned_as_it_is_opened(monkeypatch):
+    monkeypatch.setattr(address_rule, "Path", _WindowsPath)
+
+    assert readable_file("C:/logos/./x.png", FILE_SOURCE) == _WindowsPath(r"C:\logos\x.png")
 
 
 def test_cache_is_bounded_least_recently_used(provider, monkeypatch):
@@ -361,6 +388,8 @@ def test_fallback_letters_reach_text_contrast():
         "64:ff9b::7f00:1",  # NAT64
         "64:ff9b::c0a8:101",
         "64:ff9b:1::a00:1",
+        "64:ff9b:1::5db8:d70e",  # locally used NAT64: where the IPv4 address sits is not fixed
+        "64:ff9b:1:a00:1:0:5db8:d70e",
         "2002:c0a8:101::1",  # 6to4
         "::7f00:1",  # IPv4-compatible
         "::c0a8:101",
@@ -372,7 +401,7 @@ def test_non_public_addresses(address):
     assert not is_public(address)
 
 
-@pytest.mark.parametrize("address", ["64:ff9b::5db8:d70e", "64:ff9b:1::5db8:d70e", "2002:5db8:d70e::1", "2606:4700::1"])
+@pytest.mark.parametrize("address", ["64:ff9b::5db8:d70e", "2002:5db8:d70e::1", "2606:4700::1"])
 def test_ipv6_forms_of_public_addresses_stay_allowed(address):
     assert is_public(address)
 
