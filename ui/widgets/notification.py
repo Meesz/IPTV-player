@@ -28,6 +28,7 @@ class NotificationWidget(QLabel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("notification_toast")
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setWordWrap(True)
         self.hide()

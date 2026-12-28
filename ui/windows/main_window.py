@@ -23,7 +23,16 @@ from PyQt6.QtWidgets import (
 
 from core.bounded_download import is_http_url
 from core.errors import RepositoryError
-from core.models import Channel, Playlist, PlaylistReference, PlaylistSourceType, Program, stream_url_rebinder
+from core.models import (
+    ALL_CATEGORIES,
+    Channel,
+    Playlist,
+    PlaylistReference,
+    PlaylistSourceType,
+    Program,
+    category_value,
+    stream_url_rebinder,
+)
 from ui.controllers.background_tasks import wait_for_background_tasks
 from ui.controllers.epg_controller import EPGController
 from ui.controllers.favorites_controller import FavoritesController
@@ -34,6 +43,7 @@ from ui.controllers.settings_controller import SettingsController
 from ui.dialogs.playlist_manager_dialog import PlaylistManagerDialog
 from ui.styles.icons import make_icon
 from ui.styles.themes import Themes
+from ui.utils.plain_text import literal
 from ui.widgets.left_panel import LeftPanel
 from ui.widgets.loading_overlay import LoadingOverlay
 from ui.widgets.menu_bar import MenuBar
@@ -96,7 +106,8 @@ class MainWindow(QMainWindow):
         self._current_channel: Channel | None = None
         self._active_playlist_path = settings.last_playlist_identity or settings.last_playlist_path
         self._pending_channel_url = settings.last_channel_url or ""
-        self._pending_channel_group = settings.last_channel_group or ""
+        # Set only when a load is started to play a channel; at startup the saved category wins.
+        self._pending_channel_group = ""
         self._load: _Load | None = None
 
         self._apply_settings_to_window()
@@ -195,6 +206,8 @@ class MainWindow(QMainWindow):
         self.epg_status_label.setProperty("stateTone", "warning")
         self.epg_status_label.setMaximumWidth(260)
 
+        for chip in (self.playlist_status_label, self.epg_status_label):
+            chip.setTextFormat(Qt.TextFormat.PlainText)
         self.toolbar.addWidget(self.playlist_status_label)
         self.toolbar.addWidget(self.epg_status_label)
 
@@ -244,8 +257,8 @@ class MainWindow(QMainWindow):
         self.menu_bar.show_now_playing_action.toggled.connect(self._on_show_now_playing_changed)
         self.menu_bar.show_library_panel_action.toggled.connect(self._on_left_panel_visibility_changed)
 
-        self.left_panel.category_combo.currentTextChanged.connect(self._refresh_channel_list)
-        self.left_panel.category_combo.currentTextChanged.connect(self._on_category_changed)
+        self.left_panel.category_combo.currentIndexChanged.connect(self._refresh_channel_list)
+        self.left_panel.category_combo.currentIndexChanged.connect(self._on_category_changed)
         self.left_panel.sort_combo.currentIndexChanged.connect(self._on_sort_mode_changed)
         self.left_panel.search_current_group_checkbox.toggled.connect(self._on_search_scope_changed)
         self.left_panel.tabs.currentChanged.connect(self._on_active_tab_changed)
@@ -322,7 +335,10 @@ class MainWindow(QMainWindow):
     def _current_playlist(self) -> Playlist | None:
         return self.playlist_controller.get_current_playlist()
 
-    def _refresh_channel_list(self, *_args, report_render: bool = False) -> None:
+    def _selected_category(self) -> str:
+        return self.left_panel.category_combo.currentData() or ALL_CATEGORIES
+
+    def _refresh_channel_list(self, *_args, report_render: bool = False, keep_scroll: bool = False) -> None:
         playlist = self._current_playlist()
         if not playlist:
             if self._load is not None:
@@ -338,7 +354,7 @@ class MainWindow(QMainWindow):
 
         channels = self.playlist_controller.search_channels(
             self.left_panel.search_bar.text(),
-            category=self.left_panel.category_combo.currentText() or "All",
+            category=self._selected_category(),
             current_category_only=self.left_panel.search_current_group_checkbox.isChecked(),
             sort_mode=self.left_panel.sort_combo.currentData() or "name_asc",
             favorite_keys=self._favorite_keys(),
@@ -351,6 +367,8 @@ class MainWindow(QMainWindow):
             current_channel_key=self._current_channel_key(),
             progress_callback=self._on_playlist_render_progress if report_render else None,
             completion_callback=self._on_playlist_render_complete if report_render else None,
+            reveal_current=report_render,  # a playlist just opened: show what is playing
+            keep_scroll=keep_scroll,
         )
 
     def _refresh_favorites(self, *, refresh_channels: bool = True) -> None:
@@ -364,8 +382,10 @@ class MainWindow(QMainWindow):
         )
         if self._current_channel:
             self._refresh_favorite_button()
-        if refresh_channels:
-            self._refresh_channel_list()
+        self.left_panel.set_favorite_keys({channel.identity_key() for channel in favorites})
+        # Only this order depends on the favorites; every other one just needs the new stars.
+        if refresh_channels and self.left_panel.sort_combo.currentData() == "favorites_first":
+            self._refresh_channel_list(keep_scroll=True)
 
     def _refresh_recent_channels(self) -> None:
         recent = self.history_controller.get_recent_channels(limit=12)
@@ -435,6 +455,7 @@ class MainWindow(QMainWindow):
         player.stop()
         player.current_url = None
         self._current_channel = None
+        self.left_panel.set_current_channel(None)
         self.right_panel.epg_widget.clear()
         self._refresh_favorite_button()
 
@@ -473,23 +494,19 @@ class MainWindow(QMainWindow):
         )
         self._set_status_chip(self.playlist_status_label, "Rendering channels...", "warning")
 
-        self.left_panel.category_combo.blockSignals(True)
-        self.left_panel.category_combo.clear()
-        self.left_panel.category_combo.addItem("All")
-        self.left_panel.category_combo.addItems(playlist.categories)
-        target_group = (
-            self._pending_channel_group
-            or self.settings_controller.get_setting("selected_category", "All")
-            or self.settings_controller.get_setting("last_channel_group", "")
-        )
-        if target_group and target_group in playlist.categories:
-            self.left_panel.category_combo.setCurrentText(target_group)
+        combo = self.left_panel.category_combo
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(ALL_CATEGORIES, ALL_CATEGORIES)
+        for group in playlist.categories:
+            combo.addItem(f"{group} (group)" if group == ALL_CATEGORIES else group, category_value(group))
+        if self._pending_channel_group:
+            target = category_value(self._pending_channel_group)
         else:
-            self.left_panel.category_combo.setCurrentText("All")
-        self.left_panel.category_combo.blockSignals(False)
-        self.settings_controller.save_setting(
-            "selected_category", self.left_panel.category_combo.currentText() or "All"
-        )
+            target = self.settings_controller.get_setting("selected_category", ALL_CATEGORIES)
+        combo.setCurrentIndex(max(0, combo.findData(target)))
+        combo.blockSignals(False)
+        self.settings_controller.save_setting("selected_category", self._selected_category())
 
         if self._current_channel is None:
             self.right_panel.set_source_context(playlist_name)
@@ -610,9 +627,7 @@ class MainWindow(QMainWindow):
                 }
             )
         self._update_epg_status_label()
-        self._refresh_channel_list()
-        self._refresh_favorites()
-        self._refresh_recent_channels()
+        self._refresh_guide()
         if self._current_channel:
             self._update_epg(self._current_channel.epg_id)
         else:
@@ -631,6 +646,12 @@ class MainWindow(QMainWindow):
                 f"EPG loaded for {self.epg_controller.loaded_channel_count} channels",
                 NotificationType.SUCCESS,
             )
+
+    def _refresh_guide(self) -> None:
+        self.left_panel.update_guide(
+            self._current_programs_for_channels,
+            self.settings_controller.get_setting("show_now_playing_in_list", True),
+        )
 
     def _on_channel_clicked(self, payload) -> None:
         if self.settings_controller.get_setting("play_on_single_click", False):
@@ -661,7 +682,6 @@ class MainWindow(QMainWindow):
         # Never log channel.url: Xtream stream URLs carry the password in the path.
         logger.info("Playing channel %.80r (group %.80r, epg id %.80r)", channel.name, channel.group, channel.epg_id)
         self._current_channel = channel
-        self.left_panel.highlight_channel(channel)
         self._start_player(channel)
         self._refresh_favorite_button()
         self.settings_controller.save_settings(
@@ -672,6 +692,7 @@ class MainWindow(QMainWindow):
         )
         if self._active_playlist_path:
             self.history_controller.record_channel(channel, self._active_playlist_path)
+        self.left_panel.highlight_channel(channel)  # after history, so Recent already has the row
         self._update_epg(channel.epg_id)
 
     def _start_player(self, channel: Channel) -> None:
@@ -787,7 +808,7 @@ class MainWindow(QMainWindow):
                 f"EPG ID: {channel.epg_id or 'Not set'}",
             ]
         )
-        QMessageBox.information(self, "Channel Info", message)
+        QMessageBox.information(self, "Channel Info", literal(message))
 
     def _on_toggle_favorite(self) -> None:
         if not self._current_channel:
@@ -803,8 +824,8 @@ class MainWindow(QMainWindow):
         self.settings_controller.save_setting("channel_sort_mode", self.left_panel.sort_combo.currentData())
         self._refresh_channel_list()
 
-    def _on_category_changed(self, category: str) -> None:
-        self.settings_controller.save_setting("selected_category", category or "All")
+    def _on_category_changed(self, _index: int) -> None:
+        self.settings_controller.save_setting("selected_category", self._selected_category())
 
     def _on_search_text_changed(self, value: str) -> None:
         self.settings_controller.save_setting("search_text", value)
@@ -837,9 +858,7 @@ class MainWindow(QMainWindow):
         if self._load is not None:
             return
         self.settings_controller.save_setting("show_now_playing_in_list", checked)
-        self._refresh_channel_list()
-        self._refresh_favorites()
-        self._refresh_recent_channels()
+        self._refresh_guide()
 
     def _open_playlist_manager(self) -> None:
         dialog = PlaylistManagerDialog(self)
@@ -992,7 +1011,7 @@ class MainWindow(QMainWindow):
         chrome = max(0, label.sizeHint().width() - metrics.horizontalAdvance(text))
         text_width = max(0, label.maximumWidth() - chrome)
         label.setText(metrics.elidedText(text, Qt.TextElideMode.ElideRight, text_width))
-        label.setToolTip(text)
+        label.setToolTip(literal(text))
 
     def _show_error(self, message: str) -> None:
         # Only a toast: a failure elsewhere must not disturb a playlist load or render.
@@ -1052,7 +1071,7 @@ class MainWindow(QMainWindow):
             "window_geometry": self.saveGeometry().toBase64().data().decode("ascii"),
             "is_muted": is_muted,
             "active_tab_index": self.left_panel.tabs.currentIndex(),
-            "selected_category": self.left_panel.category_combo.currentText() or "All",
+            "selected_category": self._selected_category(),
             "search_text": self.left_panel.search_bar.text(),
             "left_panel_visible": self.left_panel.isVisible(),
         }

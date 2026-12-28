@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from PyQt6.QtCore import QEvent, QModelIndex, QObject, QPoint, QRect, QSortFilterProxyModel, Qt
-from PyQt6.QtGui import QKeyEvent, QMouseEvent
+from PyQt6.QtGui import QKeyEvent, QMouseEvent, QWheelEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -93,7 +93,15 @@ class _SearchPopup(QFrame):
         super().mousePressEvent(event)
 
 
-class SearchableComboBox(QComboBox):
+class WheelSafeComboBox(QComboBox):
+    """A closed combo that the mouse wheel passes over without changing the choice."""
+
+    def wheelEvent(self, event: QWheelEvent | None) -> None:
+        if event is not None:
+            event.ignore()
+
+
+class SearchableComboBox(WheelSafeComboBox):
     """Combo box with the standard closed look whose popup can be filtered by typing.
 
     Items whose text is in ``pinned_texts`` stay visible whatever the filter. The public

@@ -7,7 +7,16 @@ from pathlib import Path
 from core import limits
 from core.bounded_download import Download, download, is_http_url, temporary_download
 from core.errors import NetworkError, ParsingError, RepositoryError, ValidationError
-from core.models import Channel, ChannelQuery, ParseWarning, Playlist, PlaylistReference, PlaylistSourceType
+from core.models import (
+    ALL_CATEGORIES,
+    Channel,
+    ChannelQuery,
+    ParseWarning,
+    Playlist,
+    PlaylistReference,
+    PlaylistSourceType,
+    category_group,
+)
 from core.redaction import redact_identity, redact_text, redact_url
 from infra.db.playlist_repository import PlaylistRepository
 from infra.parsers.m3u_parser import M3UParser
@@ -147,13 +156,13 @@ class PlaylistService:
         return self.repository.get_playlist_by_identity(self._normalize_reference(reference).source_identity)
 
     def query_channels(self, playlist: Playlist, query: ChannelQuery) -> list[Channel]:
-        selected_category = query.category or "All"
+        selected_category = query.category or ALL_CATEGORIES
         search_text = query.text.strip().lower()
 
-        if selected_category == "All":
+        if selected_category == ALL_CATEGORIES:
             channels = list(playlist.channels)
         else:
-            channels = list(playlist.get_channels_by_category(selected_category))
+            channels = list(playlist.get_channels_by_category(category_group(selected_category)))
 
         if search_text:
             if not query.current_category_only:

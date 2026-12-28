@@ -176,12 +176,14 @@ class PlayerWidget(QFrame):
         self.page_stack.addWidget(self.video_surface)
 
         self.placeholder = QLabel(_IDLE_TEXT)
+        self.placeholder.setTextFormat(Qt.TextFormat.PlainText)
         self.placeholder.setObjectName("player_placeholder")
         self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.placeholder.setWordWrap(True)
         self.message_layout.addWidget(self.placeholder)
 
         self.status_overlay = QLabel(self.message_surface)
+        self.status_overlay.setTextFormat(Qt.TextFormat.PlainText)
         self.status_overlay.setObjectName("player_overlay")
         self.status_overlay.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.status_overlay.setWordWrap(True)

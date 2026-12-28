@@ -2,6 +2,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QFrame, QLabel, QListWidget, QListWidgetItem, QSizePolicy, QVBoxLayout
 
 from core.models import Program
+from ui.utils.plain_text import literal
 from ui.utils.time_format import format_display_time
 
 
@@ -25,6 +26,7 @@ class EPGWidget(QFrame):
         layout.addWidget(self.heading)
 
         self.status_label = QLabel("")
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.status_label.setObjectName("placeholder_hint")
         self.status_label.setWordWrap(True)
         self.status_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
@@ -75,7 +77,7 @@ class EPGWidget(QFrame):
         for program in programs:
             time_str = format_display_time(program.start_time)
             item = QListWidgetItem(f"{time_str}  {program.title}")
-            item.setToolTip(program.title)
+            item.setToolTip(literal(program.title))
             self.upcoming_list.addItem(item)
         self.status_label.setText("")
         self.status_label.hide()

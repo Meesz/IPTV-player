@@ -34,6 +34,7 @@ from core.models import PlaylistReference, PlaylistSourceType
 from core.redaction import redact_text, redact_url
 from ui.controllers.background_tasks import BackgroundTask, create_background_task
 from ui.dialogs.xtream_source_dialog import XtreamSourceDialog
+from ui.utils.plain_text import literal
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,7 @@ class _DetailValue(QLabel):
     def __init__(self, elide: bool = False) -> None:
         super().__init__("")
         self.setObjectName("playlist_detail_value")
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self._elide = elide
         self.setWordWrap(not elide)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -74,7 +76,7 @@ class _DetailValue(QLabel):
 
     def setText(self, text: str | None) -> None:
         super().setText(text)
-        self.setToolTip(text or "")
+        self.setToolTip(literal(text or ""))
 
     def minimumSizeHint(self) -> QSize:
         return QSize(0, super().minimumSizeHint().height())
@@ -147,6 +149,7 @@ class PlaylistManagerDialog(QDialog):
 
         self.feedback_label = QLabel("Ready.")
         self.feedback_label.setObjectName("playlist_feedback")
+        self.feedback_label.setTextFormat(Qt.TextFormat.PlainText)
         self.feedback_label.setWordWrap(True)
         self.feedback_label.setProperty("stateTone", "ready")
         root_layout.addSpacing(6)
@@ -392,7 +395,7 @@ class PlaylistManagerDialog(QDialog):
         confirm = QMessageBox.question(
             self,
             "Confirm Removal",
-            self._removal_question(item),
+            literal(self._removal_question(item)),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
@@ -775,7 +778,7 @@ class PlaylistManagerDialog(QDialog):
 
     def _show_warning(self, message: str) -> None:
         self._set_feedback("error", message)
-        QMessageBox.warning(self, "Playlist Manager", message)
+        QMessageBox.warning(self, "Playlist Manager", literal(message))
 
     def _item_title(self, playlist: PlaylistReference) -> str:
         source_kind = playlist.source_type.value.upper()

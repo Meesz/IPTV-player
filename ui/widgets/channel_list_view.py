@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 
 from PyQt6.QtCore import (
-    QAbstractListModel,
     QEvent,
     QModelIndex,
     QObject,
@@ -11,6 +10,7 @@ from PyQt6.QtCore import (
     QRect,
     QRectF,
     QSize,
+    QStringListModel,
     Qt,
     QTimer,
     pyqtSignal,
@@ -23,7 +23,13 @@ from ui.styles.themes import Themes
 from ui.utils.time_format import format_display_time
 
 
-class ChannelListModel(QAbstractListModel):
+class ChannelListModel(QStringListModel):
+    """Channel rows. Rows live in a C++ string list, so only ``data()`` is implemented in Python.
+
+    A Python ``rowCount()`` is called twice per row on every layout, which makes a 57k list too
+    slow to lay out in one pass, and a batched layout cannot scroll to rows it has not reached.
+    """
+
     ChannelRole = Qt.ItemDataRole.UserRole + 1
     TitleRole = Qt.ItemDataRole.UserRole + 2
     SubtitleRole = Qt.ItemDataRole.UserRole + 3
@@ -47,11 +53,6 @@ class ChannelListModel(QAbstractListModel):
         self._rows_by_logo_source: dict[str, list[int]] = {}
         self._rows_by_epg_id: dict[str, list[int]] = {}
         self._meta_suffixes: dict[int, str] = {}
-
-    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: B008  (QModelIndex() is the standard Qt override default)
-        if parent.isValid():
-            return 0
-        return len(self._channels)
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):  # noqa: PLR0911  (role dispatch)
         if not index.isValid() or not 0 <= index.row() < len(self._channels):
@@ -100,13 +101,54 @@ class ChannelListModel(QAbstractListModel):
         show_now_playing: bool = True,
         meta_suffixes: dict[int, str] | None = None,
     ) -> None:
-        self.beginResetModel()
         self._channels = list(channels)
         self._favorite_keys = set(favorite_keys or set())
         self._current_channel_key = current_channel_key
         self._show_now_playing = show_now_playing
         self._meta_suffixes = meta_suffixes or {}
         self._programs_by_epg_id = {}
+        self._index_rows()
+        self.setStringList([""] * len(self._channels))  # resets the model
+
+    def sync_channels(
+        self,
+        channels: list[Channel],
+        *,
+        favorite_keys: set[tuple[str, str]],
+        current_channel_key: tuple[str, str] | None,
+        show_now_playing: bool,
+        meta_suffixes: dict[int, str],
+    ) -> None:
+        """Become ``channels`` by removing, moving and inserting rows, so the view keeps its place.
+
+        Quadratic in the number of rows: meant for the short favorites and recent lists.
+        """
+        self._favorite_keys = set(favorite_keys)
+        self._current_channel_key = current_channel_key
+        self._show_now_playing = show_now_playing
+        wanted = [channel.identity_key() for channel in channels]
+        for row in reversed(range(len(self._channels))):
+            if self._channels[row].identity_key() not in wanted:
+                del self._channels[row]
+                self.removeRows(row, 1)
+        for row, channel in enumerate(channels):
+            keys = [shown.identity_key() for shown in self._channels]
+            if keys[row : row + 1] == [wanted[row]]:
+                self._channels[row] = channel
+            elif wanted[row] in keys[row:]:
+                source = keys.index(wanted[row], row)
+                del self._channels[source]
+                self._channels.insert(row, channel)
+                self.moveRows(QModelIndex(), source, 1, QModelIndex(), row)
+            else:
+                self._channels.insert(row, channel)
+                self.insertRows(row, 1)
+        self._meta_suffixes = meta_suffixes
+        self._index_rows()
+        if self._channels:
+            self._emit_rows(0, len(self._channels) - 1, sorted(_DATA_ONLY_ROLES))
+
+    def _index_rows(self) -> None:
         self._rows_by_logo_source = {}
         self._rows_by_epg_id = {}
         for row, channel in enumerate(self._channels):
@@ -114,7 +156,38 @@ class ChannelListModel(QAbstractListModel):
                 self._rows_by_logo_source.setdefault(channel.logo, []).append(row)
             if channel.epg_id:
                 self._rows_by_epg_id.setdefault(channel.epg_id, []).append(row)
-        self.endResetModel()
+
+    def _emit_rows(self, first: int, last: int, roles: list[int]) -> None:
+        self.dataChanged.emit(self.index(first), self.index(last), roles)
+
+    def channels(self) -> list[Channel]:
+        return list(self._channels)
+
+    def set_favorite_keys(self, favorite_keys: set[tuple[str, str]]) -> None:
+        changed = self._favorite_keys ^ favorite_keys
+        self._favorite_keys = set(favorite_keys)
+        self._emit_badges(changed)
+
+    def set_current_channel_key(self, channel_key: tuple[str, str] | None) -> None:
+        if channel_key == self._current_channel_key:
+            return
+        changed = {key for key in (self._current_channel_key, channel_key) if key is not None}
+        self._current_channel_key = channel_key
+        self._emit_badges(changed)
+
+    def _emit_badges(self, keys: set[tuple[str, str]]) -> None:
+        if not keys:
+            return
+        for row, channel in enumerate(self._channels):
+            if channel.identity_key() in keys:
+                self._emit_rows(row, row, [self.BadgesRole])
+
+    def reset_programs(self, show_now_playing: bool) -> None:
+        """Forget every row's programme; the caller looks up the rows it wants to show again."""
+        self._show_now_playing = show_now_playing
+        self._programs_by_epg_id = {}
+        if self._channels:
+            self._emit_rows(0, len(self._channels) - 1, [self.SubtitleRole, self.MetaRole])
 
     def clear(self) -> None:
         self.set_channels([])
@@ -131,6 +204,10 @@ class ChannelListModel(QAbstractListModel):
             if channel.identity_key() == channel_key:
                 return row
         return -1
+
+    def row_for_entry(self, channel: Channel) -> int:
+        """The row holding this very object; comparing 57k channels by value is far slower."""
+        return next((row for row, shown in enumerate(self._channels) if shown is channel), -1)
 
     def update_current_programs(self, programs: dict[str, Program]) -> None:
         if not programs:
@@ -376,8 +453,6 @@ class ChannelListView(QListView):
         self.setUniformItemSizes(True)
         self.setMouseTracking(True)
         self.setEditTriggers(QListView.EditTrigger.NoEditTriggers)
-        self.setLayoutMode(QListView.LayoutMode.Batched)
-        self.setBatchSize(256)
 
         self._model = ChannelListModel(logo_provider, self)
         self._delegate = ChannelRowDelegate(self)
@@ -406,8 +481,7 @@ class ChannelListView(QListView):
         bottom_right: QModelIndex,
         roles: Iterable[int] = (),
     ) -> None:
-        # QListView::dataChanged restarts the Batched layout for any change, which resets the
-        # scroll range to the first batch and clamps the scroll position. Roles that cannot
+        # QListView::dataChanged lays out every row again for any change. Roles that cannot
         # change row geometry (fixed row height + uniform sizes) only need a repaint, which
         # QAbstractItemView::dataChanged does for the visible rows in range. An empty role
         # list means "everything", so it keeps the full QListView handling.
@@ -431,7 +505,17 @@ class ChannelListView(QListView):
         current_channel_key: tuple[str, str] | None = None,
         show_now_playing: bool = True,
         meta_suffixes: dict[int, str] | None = None,
+        keep_scroll: bool = False,
     ) -> None:
+        """Replace the rows. A selected channel that is still listed stays selected.
+
+        It also stays at the same height on screen; ``keep_scroll`` keeps the scroll position instead.
+        """
+        selected = self._selected_channel()
+        top = self._on_screen_top(self.currentIndex()) if selected else None
+        bar = self.verticalScrollBar()
+        assert bar is not None  # QAbstractScrollArea always creates its scroll bars
+        scroll = bar.value()
         self._model.set_channels(
             channels,
             favorite_keys=favorite_keys,
@@ -440,7 +524,44 @@ class ChannelListView(QListView):
             meta_suffixes=meta_suffixes,
         )
         self.clearSelection()
+        # The scroll range must cover the new rows before positioning.
+        self.doItemsLayout()  # type: ignore[attr-defined]  # missing from the PyQt6 stubs
+        row = self._row_of(selected) if selected else -1
+        if row >= 0:
+            self._set_current_row(row)
+        if keep_scroll:
+            bar.setValue(scroll)
+        elif row >= 0 and top is not None:
+            bar.setValue(0)
+            bar.setValue(self.visualRect(self._model.index(row)).top() - top)
+        else:
+            bar.setValue(0)
         self._schedule_visible_channels_changed()
+
+    def _selected_channel(self) -> Channel | None:
+        index = self.currentIndex()
+        selection = self.selectionModel()
+        if selection is None or not index.isValid() or not selection.isSelected(index):
+            return None
+        return self._model.channel_at(index.row())
+
+    def _on_screen_top(self, index: QModelIndex) -> int | None:
+        viewport = self.viewport()
+        assert viewport is not None  # item views always have a viewport
+        rect = self.visualRect(index)
+        return rect.top() if rect.intersects(viewport.rect()) else None
+
+    def _row_of(self, channel: Channel) -> int:
+        # Several rows can share an identity; prefer the very same entry.
+        row = self._model.row_for_entry(channel)
+        return row if row >= 0 else self._model.row_for_channel_key(channel.identity_key())
+
+    def _set_current_row(self, row: int) -> None:
+        # Auto-scroll would move the list before we have decided whether it should move.
+        auto_scroll = self.hasAutoScroll()
+        self.setAutoScroll(False)
+        self.setCurrentIndex(self._model.index(row))
+        self.setAutoScroll(auto_scroll)
 
     def clear_channels(self) -> None:
         self._model.clear()
@@ -450,13 +571,18 @@ class ChannelListView(QListView):
         self._model.update_current_programs(programs)
 
     def select_channel_key(self, channel_key: tuple[str, str] | None) -> None:
-        row = self._model.row_for_channel_key(channel_key)
+        """Select the channel's row, scrolling to it only when it is off screen."""
+        selected = self._selected_channel()
+        if selected and selected.identity_key() == channel_key:
+            row = self.currentIndex().row()
+        else:
+            row = self._model.row_for_channel_key(channel_key)
         if row < 0:
-            self.clearSelection()
             return
+        self._set_current_row(row)
         index = self._model.index(row)
-        self.setCurrentIndex(index)
-        self.scrollTo(index, QListView.ScrollHint.PositionAtCenter)
+        if self._on_screen_top(index) is None:
+            self.scrollTo(index, QListView.ScrollHint.PositionAtCenter)
 
     def refresh_visible_programs(self, resolver: Callable[[list[Channel]], dict[str, Program]]) -> None:
         channels = self.visible_channels()

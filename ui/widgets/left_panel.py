@@ -10,7 +10,6 @@ from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPixmap
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PyQt6.QtWidgets import (
     QCheckBox,
-    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -25,7 +24,7 @@ from core.models import Channel, Program
 from ui.styles.themes import Themes
 from ui.widgets.channel_list_view import ChannelListView
 from ui.widgets.search_bar import SearchBar
-from ui.widgets.searchable_combo_box import SearchableComboBox
+from ui.widgets.searchable_combo_box import SearchableComboBox, WheelSafeComboBox
 
 SORT_OPTIONS = [
     ("A-Z", "name_asc"),
@@ -163,12 +162,14 @@ class CollectionStateWidget(QFrame):
         layout.addStretch(1)
 
         self.title_label = QLabel(title)
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
         self.title_label.setObjectName("state_title")
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.title_label.setWordWrap(True)
         layout.addWidget(self.title_label)
 
         self.detail_label = QLabel(detail)
+        self.detail_label.setTextFormat(Qt.TextFormat.PlainText)
         self.detail_label.setObjectName("state_detail")
         self.detail_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.detail_label.setWordWrap(True)
@@ -261,7 +262,7 @@ class LeftPanel(QFrame):
         self.category_combo.setPlaceholderText("Category")
         controls.addWidget(self.category_combo, stretch=2)
 
-        self.sort_combo = QComboBox()
+        self.sort_combo = WheelSafeComboBox()
         for label, value in SORT_OPTIONS:
             self.sort_combo.addItem(label, value)
         controls.addWidget(self.sort_combo, stretch=1)
@@ -327,7 +328,7 @@ class LeftPanel(QFrame):
             empty_detail=_EMPTY_CHANNELS_DETAIL,
         )
 
-    def set_channel_results(
+    def set_channel_results(  # noqa: PLR0913  (keyword-only options of one refill)
         self,
         channels: list[Channel],
         *,
@@ -340,6 +341,8 @@ class LeftPanel(QFrame):
         empty_detail: str = _EMPTY_CHANNELS_DETAIL,
         progress_callback: Callable[[int, int], None] | None = None,
         completion_callback: Callable[[], None] | None = None,
+        reveal_current: bool = False,
+        keep_scroll: bool = False,
     ) -> None:
         self.cancel_channel_population()
         favorites = favorites or set()
@@ -362,9 +365,10 @@ class LeftPanel(QFrame):
             favorite_keys=favorites,
             current_channel_key=current_channel_key,
             show_now_playing=show_now_playing,
+            keep_scroll=keep_scroll,
         )
         self.channel_list.update_current_programs(current_programs)
-        if current_channel_key:
+        if reveal_current:
             self.channel_list.select_channel_key(current_channel_key)
         self._schedule_visible_program_refresh()
         if progress_callback:
@@ -385,25 +389,20 @@ class LeftPanel(QFrame):
         show_now_playing: bool = True,
         current_channel_key: tuple[str, str] | None = None,
     ) -> None:
-        current_programs = current_programs or {}
-        if not channels:
-            self.favorites_list.clear_channels()
-            self._set_collection_state(self.favorites_list, _EMPTY_FAVORITES_TITLE, _EMPTY_FAVORITES_DETAIL)
-            return
-
-        self._show_collection(self.favorites_list)
-        favorites_set = {channel.identity_key() for channel in channels}
         meta_suffixes = {i: f"Source {Path(ch.playlist_path or 'active').name}" for i, ch in enumerate(channels)}
-        self.favorites_list.set_channels(
+        self.favorites_list.channel_model.sync_channels(
             channels,
-            favorite_keys=favorites_set,
+            favorite_keys={channel.identity_key() for channel in channels},
             current_channel_key=current_channel_key,
             show_now_playing=show_now_playing,
             meta_suffixes=meta_suffixes,
         )
-        self.favorites_list.update_current_programs(current_programs)
-        if current_channel_key:
-            self.favorites_list.select_channel_key(current_channel_key)
+        if not channels:
+            self._set_collection_state(self.favorites_list, _EMPTY_FAVORITES_TITLE, _EMPTY_FAVORITES_DETAIL)
+            return
+
+        self._show_collection(self.favorites_list)
+        self.favorites_list.update_current_programs(current_programs or {})
 
     def add_recent_channels(
         self,
@@ -414,28 +413,24 @@ class LeftPanel(QFrame):
         favorites: set[tuple[str, str]] | None = None,
         current_channel_key: tuple[str, str] | None = None,
     ) -> None:
-        current_programs = current_programs or {}
-        if not channels:
-            self.recent_list.clear_channels()
-            self._set_collection_state(self.recent_list, _EMPTY_RECENT_TITLE, _EMPTY_RECENT_DETAIL)
-            return
-
-        self._show_collection(self.recent_list)
         meta_suffixes: dict[int, str] = {}
         for i, ch in enumerate(channels):
             if ch.last_played_at:
                 played_at = datetime.fromtimestamp(ch.last_played_at).strftime("%Y-%m-%d %H:%M")
                 meta_suffixes[i] = f"Last played {played_at}"
-        self.recent_list.set_channels(
+        self.recent_list.channel_model.sync_channels(
             channels,
             favorite_keys=favorites or set(),
             current_channel_key=current_channel_key,
             show_now_playing=show_now_playing,
             meta_suffixes=meta_suffixes,
         )
-        self.recent_list.update_current_programs(current_programs)
-        if current_channel_key:
-            self.recent_list.select_channel_key(current_channel_key)
+        if not channels:
+            self._set_collection_state(self.recent_list, _EMPTY_RECENT_TITLE, _EMPTY_RECENT_DETAIL)
+            return
+
+        self._show_collection(self.recent_list)
+        self.recent_list.update_current_programs(current_programs or {})
 
     def show_loading_state(self, target: str, title: str, detail: str, *, action_label: str = "") -> None:
         widget = self._widget_for_target(target)
@@ -452,8 +447,28 @@ class LeftPanel(QFrame):
             view.set_theme_mode(mode)
 
     def highlight_channel(self, channel: Channel) -> None:
+        self.set_current_channel(channel.identity_key())
         for view in (self.channel_list, self.favorites_list, self.recent_list):
             view.select_channel_key(channel.identity_key())
+
+    def set_current_channel(self, channel_key: tuple[str, str] | None) -> None:
+        """Move the PLAYING badge in all three lists."""
+        for view in (self.channel_list, self.favorites_list, self.recent_list):
+            view.channel_model.set_current_channel_key(channel_key)
+
+    def set_favorite_keys(self, favorite_keys: set[tuple[str, str]]) -> None:
+        for view in (self.channel_list, self.favorites_list, self.recent_list):
+            view.channel_model.set_favorite_keys(favorite_keys)
+
+    def update_guide(self, resolver: Callable[[list[Channel]], dict[str, Program]], show_now_playing: bool) -> None:
+        """Show a new guide, or show or hide programmes, without refilling the lists."""
+        self._channel_program_resolver = resolver if show_now_playing else None
+        for view in (self.channel_list, self.favorites_list, self.recent_list):
+            view.channel_model.reset_programs(show_now_playing)
+        # The channel list can be huge, so only what is on screen is looked up.
+        self.channel_list.refresh_visible_programs(resolver)
+        for view in (self.favorites_list, self.recent_list):
+            view.update_current_programs(resolver(view.channel_model.channels()))
 
     def _widget_for_target(self, target: str) -> QWidget:
         mapping = {

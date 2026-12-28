@@ -104,6 +104,7 @@ class XtreamSourceDialog(QDialog):
         self._add_address_labels(layout)
 
         self.error_label = QLabel("")
+        self.error_label.setTextFormat(Qt.TextFormat.PlainText)
         self.error_label.setObjectName("playlist_feedback")
         self.error_label.setProperty("stateTone", "error")
         self.error_label.setWordWrap(True)
@@ -116,6 +117,7 @@ class XtreamSourceDialog(QDialog):
 
     def _add_address_labels(self, layout: QVBoxLayout) -> None:
         self.address_label = QLabel("")
+        self.address_label.setTextFormat(Qt.TextFormat.PlainText)
         self.address_label.setObjectName("dialog_subtitle")
         self.address_label.setWordWrap(True)
         self.address_label.setVisible(False)

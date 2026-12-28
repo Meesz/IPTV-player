@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
 from core.models import Channel, Program
 from ui.styles.icons import make_icon
 from ui.styles.themes import Themes
+from ui.utils.plain_text import literal
 from ui.utils.time_format import format_display_time
 from ui.widgets.epg_widget import EPGWidget
 from ui.widgets.player_widget import PlayerWidget
@@ -34,6 +35,7 @@ class ElidedLabel(QLabel):
 
     def __init__(self, text: str = "", parent: QWidget | None = None):
         super().__init__(parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self._full_text = ""
         self._head = ""
         self._suffix = ""
@@ -52,7 +54,7 @@ class ElidedLabel(QLabel):
         self._head = head
         self._suffix = suffix
         self._full_text = head + suffix
-        self.setToolTip(self._full_text)
+        self.setToolTip(literal(self._full_text))
         self._apply_elision()
 
     def _apply_elision(self) -> None:
@@ -90,6 +92,7 @@ class ClampedTextLabel(QLabel):
     def __init__(self, max_lines: int = 2, parent: QWidget | None = None):
         super().__init__(parent)
         self._max_lines = max_lines
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self._full_text = ""
         self.setWordWrap(False)
         self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
@@ -103,7 +106,7 @@ class ClampedTextLabel(QLabel):
     def setText(self, text: str | None) -> None:
         text = "" if text is None else text
         self._full_text = text
-        self.setToolTip(text)
+        self.setToolTip(literal(text))
         self._apply_clamp()
 
     def _wrapped_lines(self, width: int) -> list[str]:
@@ -380,7 +383,7 @@ class RightPanel(QFrame):
 
     def _set_program_description(self, text: str) -> None:
         self.program_description_label.setText(text)
-        self.program_description_label.setToolTip(text)
+        self.program_description_label.setToolTip(literal(text))
 
     def set_now_playing(
         self,

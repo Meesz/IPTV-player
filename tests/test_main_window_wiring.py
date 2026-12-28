@@ -13,7 +13,7 @@ import pytest
 from PyQt6.QtCore import QEvent, Qt
 from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QLabel, QPushButton
+from PyQt6.QtWidgets import QLabel, QMessageBox, QPushButton, QWidget
 
 from app import main as app_main
 from core.errors import RepositoryError
@@ -950,6 +950,133 @@ def test_advertised_guide_is_not_loaded(qapp, make_window, db_path, tmp_path, re
     )
 
     assert requested_guides == []
+
+
+def _lists(window: MainWindow):
+    return (window.left_panel.channel_list, window.left_panel.favorites_list, window.left_panel.recent_list)
+
+
+def _badges(view) -> dict[str, list[str]]:
+    model = view.channel_model
+    return {
+        model.channel_at(row).name: [text for text, _tone in model.data(model.index(row), model.BadgesRole)]
+        for row in range(model.rowCount())
+    }
+
+
+def _count_resets(window: MainWindow) -> list[bool]:
+    resets: list[bool] = []
+    for view in _lists(window):
+        view.channel_model.modelReset.connect(lambda: resets.append(True))
+    return resets
+
+
+def test_playing_and_favorite_badges_update_without_resetting_a_list(qapp, loaded_window):
+    window = loaded_window
+    channels, favorites, recent = _lists(window)
+    resets = _count_resets(window)
+
+    _activate_first_channel(qapp, window)
+    playing = window._current_channel.name
+    other = next(name for name in _badges(channels) if name != playing)
+
+    assert _badges(channels) == {playing: ["PLAYING"], other: []}
+    assert _badges(recent) == {playing: ["PLAYING"]}
+
+    window._on_toggle_favorite()
+    assert _badges(channels)[playing] == ["PLAYING", "FAV"]
+    assert _badges(favorites) == {playing: ["PLAYING", "FAV"]}
+    assert _badges(recent) == {playing: ["PLAYING", "FAV"]}
+
+    window._play_channel(channels.channel_model.channel_at(1))
+    assert _badges(channels) == {playing: ["FAV"], other: ["PLAYING"]}
+    assert _badges(favorites) == {playing: ["FAV"]}
+    assert _badges(recent) == {other: ["PLAYING"], playing: ["FAV"]}
+
+    window._play_channel(channels.channel_model.channel_at(0))
+    window._on_toggle_favorite()
+    assert _badges(favorites) == {}
+    assert resets == []
+
+
+def test_guide_load_and_now_playing_toggle_do_not_reset_a_list(qapp, loaded_window, clock):
+    window = loaded_window
+    channel = _activate_first_channel(qapp, window)
+    window.favorites_controller.add_favorite(channel)
+    EPGRepository(SQLiteConnection(db_path=window.settings_controller.service.repository.db.db_path)).save_all(
+        _guide(("First", -10, 10))
+    )
+    resets = _count_resets(window)
+
+    def subtitles() -> list[str]:
+        return [
+            view.channel_model.data(view.channel_model.index(row), view.channel_model.SubtitleRole)
+            for view in _lists(window)
+            for row in range(view.channel_model.rowCount())
+            if view.channel_model.channel_at(row).url == NEWS_URL
+        ]
+
+    window._on_epg_loaded()
+    assert subtitles() == ["First"] * 3
+
+    window.menu_bar.show_now_playing_action.setChecked(False)
+    assert subtitles() == ["News"] * 3
+
+    window.menu_bar.show_now_playing_action.setChecked(True)
+    assert subtitles() == ["First"] * 3
+    assert resets == []
+
+
+def test_group_named_all_is_distinct_and_the_chosen_category_survives_a_restart(qapp, make_window, db_path, tmp_path):
+    path = tmp_path / "all.m3u"
+    path.write_text(M3U.replace('group-title="Sports"', 'group-title="All"'), encoding="utf-8")
+    window = make_window(db_path)
+    window.playlist_controller.load_playlist(str(path))
+    _wait_for_render(qapp, window)
+    combo = window.left_panel.category_combo
+
+    def names(shown: MainWindow) -> list[str]:
+        model = shown.left_panel.channel_list.channel_model
+        return [model.channel_at(row).name for row in range(model.rowCount())]
+
+    assert [combo.itemText(i) for i in range(combo.count())] == ["All", "All (group)", "News"]
+    _activate_first_channel(qapp, window)  # a news channel is the last one played
+
+    for choice, expected in (("All (group)", ["Sport One"]), ("All", ["News One", "Sport One"])):
+        combo = window.left_panel.category_combo
+        combo.setCurrentText(choice)
+        assert names(window) == expected
+        window.close()
+
+        window = make_window(db_path)
+        _wait_for_render(qapp, window)
+
+        assert window.left_panel.category_combo.currentText() == choice
+        assert names(window) == expected
+
+
+def test_provider_markup_is_shown_literally(qapp, make_window, db_path, tmp_path, monkeypatch):
+    name = '<b>x</b><img src="file:///nope.png">'
+    path = tmp_path / "markup.m3u"
+    path.write_text(f'#EXTM3U\n#EXTINF:-1 group-title="<i>g</i>",{name}\nhttp://streams.example/a\n', "utf-8")
+    window = make_window(db_path)
+    window.playlist_controller.load_playlist(str(path))
+    _wait_for_render(qapp, window)
+    _activate_first_channel(qapp, window)
+    boxes: list[str] = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *args: boxes.append(args[2]))
+    window.show_notification(name, NotificationType.ERROR)
+    window._on_channel_info()
+
+    labels = [label for label in window.findChildren(QLabel) if "<b>x" in label.text() or "<i>g" in label.text()]
+    assert window.notification in labels
+    assert {label.textFormat() for label in labels} == {Qt.TextFormat.PlainText}
+    # Tooltips and message boxes guess the format, so markup must arrive escaped.
+    tooltips = [widget.toolTip() for widget in window.findChildren(QWidget) if "nope.png" in widget.toolTip()]
+    assert tooltips
+    for shown in (*tooltips, *boxes):
+        assert "&lt;b&gt;x" in shown
+        assert "<b>x" not in shown
 
 
 def test_error_toasts_stay_longer_and_close_on_click(qapp, make_window, db_path):

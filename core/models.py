@@ -13,6 +13,22 @@ from core.errors import ValidationError
 _BARE_HOST_RE = re.compile(r"(\[[0-9a-fA-F:.%]+\]|[^\s/:?#\[\]]+)(:\d+)?([/?#]|$)")
 
 
+# The category filter value for "every channel"; also what settings have always stored for it.
+ALL_CATEGORIES = "All"
+# A provider group may be called "All" too; its value must not collide with the one above.
+_GROUP_NAMED_ALL = "\x1fAll"
+
+
+def category_value(group: str) -> str:
+    """The category filter and settings value for a channel group."""
+    return _GROUP_NAMED_ALL if group == ALL_CATEGORIES else group
+
+
+def category_group(value: str) -> str:
+    """The channel group a category value other than ``ALL_CATEGORIES`` stands for."""
+    return ALL_CATEGORIES if value == _GROUP_NAMED_ALL else value
+
+
 class PlaylistSourceType(str, Enum):
     FILE = "file"
     URL = "url"
@@ -206,7 +222,7 @@ class ParseWarning:
 class ChannelQuery:
     """Canonical channel filtering and sorting input."""
 
-    category: str = "All"
+    category: str = ALL_CATEGORIES
     text: str = ""
     current_category_only: bool = True
     sort_mode: str = "name_asc"
