@@ -592,6 +592,10 @@ class MainWindow(QMainWindow):
         def follow(channel: Channel) -> Channel:
             return self._carry_over_channel(channel, playlist) if channel.playlist_path in identities else channel
 
+        remembered = (self._current_channel, self._last_played, *self._recent_walk)
+        zapped = next((c for c in remembered if c and c.identity_key() == self._zap_key), None)
+        if zapped:
+            self._zap_key = follow(zapped).identity_key()
         self._last_played = follow(self._last_played) if self._last_played else None
         self._previous_channel = follow(self._previous_channel) if self._previous_channel else None
         self._recent_walk = [follow(channel) for channel in self._recent_walk]
@@ -834,8 +838,8 @@ class MainWindow(QMainWindow):
             return
 
         playlist = self._current_playlist()
-        if playlist and channel.playlist_path == playlist.source_path and not playlist.get_channel_by_url(channel.url):
-            # A saved or remembered entry whose address the source has since changed.
+        if playlist and channel.playlist_path == playlist.source_path and not playlist.lists(channel.url, channel.name):
+            # A saved or remembered entry whose address the source has since changed or reused.
             listed = playlist.locate(channel.url, channel.name, channel.group)
             if listed is None:
                 self.show_notification(_NOT_LISTED_MESSAGE, NotificationType.WARNING)

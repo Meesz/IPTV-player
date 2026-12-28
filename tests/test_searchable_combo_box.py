@@ -142,6 +142,16 @@ def test_items_repopulated_after_clear_are_filterable(combo):
     assert _visible_texts(combo) == ["All", "DE| NEWS"]
 
 
+@pytest.mark.parametrize("query", ["lodz", "ŁÓDŹ", "lodz-", "łódź tv4"])
+def test_filter_folds_letters_like_the_channel_search(combo, query):
+    combo.addItem("PL| Łódź TV 4")
+    combo.showPopup()
+
+    combo.search_field.setText(query)
+
+    assert _visible_texts(combo) == ["All", "PL| Łódź TV 4"]
+
+
 def test_empty_combo_does_not_open(qapp):
     widget = SearchableComboBox()
     widget.showPopup()

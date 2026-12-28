@@ -325,6 +325,18 @@ def test_loading_with_a_new_password_updates_saved_urls(qapp, library):
     assert library.playlists.get_saved_playlists()[0].xtream.password == NEW_PASSWORD
 
 
+def test_rebind_and_relink_in_one_load_keep_every_saved_row(qapp, library):
+    old, new = _xtream(), _xtream(NEW_PASSWORD)
+    group = library.add(old)[0].group
+    gone = Channel("Channel 1", _url(old, 9), group, playlist_path=old.source_identity)
+    library.favorites.add_favorite(gone)
+
+    _load_through_controller(library, new)
+
+    # The Xtream rebinder moves the accounts; nothing is matched by name on top of it.
+    assert library.urls(new.source_identity) == (sorted([*_urls(new), _url(new, 9)]), _urls(new))
+
+
 def test_settings_reload_sees_a_rebind(library):
     old, new = _xtream(), _xtream(NEW_PASSWORD)
     library.activate(old, library.add(old)[0])

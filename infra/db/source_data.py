@@ -1,10 +1,11 @@
 """Rows that belong to one playlist source: favorites, history and the saved restart state.
 
-Every function runs inside a transaction the caller opened.
+Every function that writes runs inside a transaction the caller opened.
 """
 
 import sqlite3
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 
 from core.models import Playlist, PlaylistReference, PlaylistSourceType, stream_url_rebinder
 
@@ -22,38 +23,85 @@ def move_source_data(conn: sqlite3.Connection, rebinds: Sequence[Rebind]) -> Non
     _rewrite(conn, moves)
 
 
-def has_unlisted_data(conn: sqlite3.Connection, identities: Sequence[str], playlist: Playlist) -> bool:
+def has_displaced_data(conn: sqlite3.Connection, playlist: Playlist) -> bool:
+    """Whether a saved row's URL no longer lists a channel of its name."""
     return any(
-        playlist.get_channel_by_url(row["url"]) is None
+        not playlist.lists(row["url"], row["name"])
         for table in _TABLES
-        for identity in identities
-        for row in conn.execute(f"SELECT url FROM {table} WHERE playlist_path = ?", (identity,))
+        for row in conn.execute(f"SELECT url, name FROM {table} WHERE playlist_path = ?", (playlist.source_path,))
     )
 
 
-def relink_source_data(conn: sqlite3.Connection, playlist: Playlist) -> dict[str, str]:
-    """Give saved rows whose URL the source no longer lists the URL of their one namesake.
+@dataclass(frozen=True)
+class Relink:
+    """What following the channels of a reloaded M3U source would change."""
 
-    Rows without exactly one are left as they are. Returns ``{old URL: new URL}``.
+    moves: dict[str, list[tuple[str, int]]]  # table: (new URL, rowid)
+    urls: dict[str, str]  # where the channel saved at an old URL is listed now
+    resume: str | None  # the new last_channel_url, if that changes
+
+    @property
+    def writes(self) -> bool:
+        return self.resume is not None or any(self.moves.values())
+
+
+def plan_relink(conn: sqlite3.Connection, playlist: Playlist) -> Relink:
+    """Decide which saved rows move to their one namesake's URL; reads only.
+
+    A row stays if its URL still lists its name or it has no unique namesake. No row is ever
+    deleted or merged: one whose target another row keeps holding stays where it is.
     """
-    moved: dict[str, str] = {}
-    moves: dict[str, list[dict]] = {table: [] for table in _TABLES}
-    for table in _TABLES:
-        query = f"SELECT rowid AS row_id, * FROM {table} WHERE playlist_path = ? ORDER BY rowid"
-        for row in conn.execute(query, (playlist.source_path,)):
-            if playlist.get_channel_by_url(row["url"]) is not None:
-                continue
-            channel = playlist.find_namesake(row["name"], row["group_name"] or "")
-            if channel is not None:
-                moves[table].append({**dict(row), "url": channel.url})
-                moved[row["url"]] = channel.url
-    _rewrite(conn, moves)
-    # So that the next start still resumes, even if nothing plays before then.
-    conn.executemany(
-        "UPDATE settings SET value = ? WHERE key = 'last_channel_url' AND value = ?",
-        [(new, old) for old, new in moved.items()],
-    )
-    return moved
+    moves: dict[str, list[tuple[str, int]]] = {}
+    urls: dict[str, str] = {}
+    # Where two rows want one URL, the first in this order gets it.
+    for table, order in (("favorites", "rowid"), ("recent_channels", "played_at DESC, rowid")):
+        query = f"SELECT rowid AS row_id, url, name, group_name FROM {table} WHERE playlist_path = ? ORDER BY {order}"
+        rows = conn.execute(query, (playlist.source_path,)).fetchall()
+        wanted: dict[int, str] = {}
+        for row in rows:
+            if not playlist.lists(row["url"], row["name"]):
+                channel = playlist.find_namesake(row["name"], row["group_name"] or "")
+                if channel is not None:
+                    wanted[row["row_id"]] = channel.url
+        moving = _unblocked(rows, wanted)
+        moves[table] = [(url, row_id) for row_id, url in moving.items()]
+        for row in rows:
+            if table == "favorites":
+                if row["row_id"] in moving:
+                    urls[row["url"]] = moving[row["row_id"]]
+            # History is what was played, so it decides, even for a row that cannot move itself.
+            elif row["row_id"] in wanted:
+                urls[row["url"]] = wanted[row["row_id"]]
+            else:
+                urls.pop(row["url"], None)
+    saved = conn.execute("SELECT value FROM settings WHERE key = 'last_channel_url'").fetchone()
+    return Relink(moves, urls, urls.get(saved["value"]) if saved else None)
+
+
+def apply_relink(conn: sqlite3.Connection, plan: Relink) -> None:
+    for table, moves in plan.moves.items():
+        query = f"UPDATE {table} SET url = ? WHERE rowid = ?"
+        # Out of the way first: in a chain or a swap a row's target is still taken. No URL has a newline.
+        conn.executemany(query, [(f"\n{row_id}", row_id) for _url, row_id in moves])
+        conn.executemany(query, moves)
+    if plan.resume is not None:  # so that the next start still resumes, even if nothing plays before then
+        conn.execute("UPDATE settings SET value = ? WHERE key = 'last_channel_url'", (plan.resume,))
+
+
+def _unblocked(rows: Sequence[sqlite3.Row], wanted: dict[int, str]) -> dict[int, str]:
+    """The part of ``wanted`` (rowid: target URL) that leaves every row with a URL of its own."""
+    by_target: dict[str, sqlite3.Row] = {}
+    for row in rows:
+        if row["row_id"] in wanted:
+            by_target.setdefault(wanted[row["row_id"]], row)
+    chosen = {row["row_id"] for row in by_target.values()}
+    # A row that stays keeps its URL, which keeps the row wanting it where it is, and so on.
+    staying = [row["url"] for row in rows if row["row_id"] not in chosen]
+    while staying:
+        blocked = by_target.pop(staying.pop(), None)
+        if blocked is not None:
+            staying.append(blocked["url"])
+    return {row["row_id"]: target for target, row in by_target.items()}
 
 
 def _rewrite(conn: sqlite3.Connection, moves: dict[str, list[dict]]) -> None:

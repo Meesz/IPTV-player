@@ -2,6 +2,8 @@
 
 # ruff: noqa: F811  (the wiring tests' fixtures are imported, then named as arguments)
 
+import random
+import sqlite3
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -28,6 +30,8 @@ from core.models import Channel, ChannelQuery, Playlist, PlaylistReference, Play
 from core.services.playlist_service import PlaylistService
 from infra.db.favorites_repository import FavoritesRepository
 from infra.db.history_repository import HistoryRepository
+from infra.db.playlist_repository import PlaylistRepository
+from infra.db.settings_repository import SettingsRepository
 from infra.db.sqlite_connection import SQLiteConnection
 from ui.widgets.left_panel import _unsaved_source
 
@@ -109,7 +113,7 @@ def test_saved_rows_without_exactly_one_namesake_are_left_alone(qapp, loaded_win
     assert sorted(_saved(loaded_window)[0]) == [NEWS_URL, "http://streams.example/sport-one"]
 
 
-def test_rows_that_become_equal_are_merged_keeping_order_and_the_latest_date(
+def test_rows_wanting_the_same_address_both_survive_and_the_latest_one_moves(
     qapp, loaded_window, db_path, playlist_file
 ):
     identity = _source(playlist_file).source_identity
@@ -122,8 +126,238 @@ def test_rows_that_become_equal_are_merged_keeping_order_and_the_latest_date(
 
     _reload(qapp, loaded_window, playlist_file)
 
-    assert _saved(loaded_window) == ([NEWS_URL], [NEWS_URL])
+    assert _saved(loaded_window) == ([NEWS_URL, "http://x/older"], [NEWS_URL, "http://x/old"])
     assert history.get_recent_channels()[0].last_played_at == 200
+
+
+class _Saved:
+    """A temporary database with saved rows for one M3U source."""
+
+    def __init__(self, folder: Path):
+        self.db = SQLiteConnection(db_path=folder / "saved.db")
+        self.repository = PlaylistRepository(self.db)
+        self.favorites = FavoritesRepository(self.db)
+        self.history = HistoryRepository(self.db)
+        self.settings = SettingsRepository(self.db)
+        self.reference = _source(folder / "list.m3u")
+        self.identity = self.reference.source_identity
+
+    def playlist(self, *entries: tuple[str, str], group: str = "News") -> Playlist:
+        channels = [Channel(name, url, group, playlist_path=self.identity) for name, url in entries]
+        return Playlist("list", source_path=self.identity, source_reference=self.reference, channels=channels)
+
+    def star(self, *entries: tuple[str, str]) -> None:
+        for name, url in entries:
+            self.favorites.add_favorite(Channel(name, url, "News", playlist_path=self.identity))
+
+    def played(self, *entries: tuple[str, str]) -> None:
+        for played_at, (name, url) in enumerate(entries, start=1):
+            self.history.record_channel(Channel(name, url, "News"), self.identity, played_at)
+
+    def rows(self, table: str) -> list[dict]:
+        with self.db.get_connection() as conn:
+            return [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+
+    def pairs(self, table: str) -> list[tuple[str, str]]:
+        return [(row["name"], row["url"]) for row in self.rows(table)]
+
+
+@pytest.fixture
+def saved(tmp_path) -> _Saved:
+    return _Saved(tmp_path)
+
+
+def test_a_removed_entry_that_shifts_the_addresses_deletes_nothing(saved):
+    rows = [("A", "http://x/1"), ("B", "http://x/2"), ("C", "http://x/3")]
+    saved.star(*rows)
+    saved.played(*rows)
+    playlist = saved.playlist(("B", "http://x/1"), ("C", "http://x/2"))
+
+    playlist.relinked_urls = saved.repository.relink_source_data(playlist)
+
+    assert saved.pairs("favorites") == rows
+    assert saved.pairs("recent_channels") == rows
+    assert [playlist.locate(url, name, "News").url for name, url in rows[1:]] == ["http://x/1", "http://x/2"]
+
+
+def test_an_entry_inserted_in_front_moves_the_whole_chain(saved):
+    rows = [("A", "http://x/1"), ("B", "http://x/2"), ("C", "http://x/3")]
+    saved.star(*rows)
+    saved.played(*rows)
+    saved.settings.save_setting("last_channel_url", "http://x/1")
+    before = saved.rows("favorites"), saved.rows("recent_channels")
+    playlist = saved.playlist(("New", "http://x/1"), ("A", "http://x/2"), ("B", "http://x/3"), ("C", "http://x/4"))
+
+    saved.repository.relink_source_data(playlist)
+
+    shifted = [("A", "http://x/2"), ("B", "http://x/3"), ("C", "http://x/4")]
+    assert saved.pairs("favorites") == shifted
+    assert saved.pairs("recent_channels") == shifted
+    assert saved.settings.get_setting("last_channel_url") == "http://x/2"
+    after = saved.rows("favorites"), saved.rows("recent_channels")
+    assert [[{**row, "url": ""} for row in table] for table in after] == [
+        [{**row, "url": ""} for row in table] for table in before
+    ]
+
+
+def test_two_channels_that_swap_addresses_swap_their_rows(saved):
+    saved.star(("A", "http://x/1"), ("B", "http://x/2"))
+
+    saved.repository.relink_source_data(saved.playlist(("A", "http://x/2"), ("B", "http://x/1")))
+
+    assert saved.pairs("favorites") == [("A", "http://x/2"), ("B", "http://x/1")]
+
+
+def test_the_placeholder_name_of_untitled_entries_is_no_namesake(saved):
+    saved.star(("Unknown Channel", "http://x/1"))
+    playlist = saved.playlist(("Unknown Channel", "http://x/2"))
+
+    assert saved.repository.relink_source_data(playlist) == {}
+
+    assert saved.pairs("favorites") == [("Unknown Channel", "http://x/1")]
+    assert playlist.find_namesake("Unknown Channel", "News") is None
+
+
+def test_xtream_sources_are_left_to_their_own_rebinder(saved):
+    saved.star(("A", "http://x/1"))
+    playlist = saved.playlist(("A", "http://x/2"))
+    playlist.source_reference = PlaylistReference(name="p", source_type=PlaylistSourceType.XTREAM)
+
+    assert saved.repository.relink_source_data(playlist) == {}
+    assert saved.pairs("favorites") == [("A", "http://x/1")]
+
+
+def test_favorite_and_history_that_disagree_on_the_name_each_follow_their_own(saved):
+    saved.star(("A", "http://x/1"))
+    saved.played(("B", "http://x/1"))
+    saved.settings.save_setting("last_channel_url", "http://x/1")
+    playlist = saved.playlist(("B", "http://x/1"), ("A", "http://x/2"))
+
+    playlist.relinked_urls = saved.repository.relink_source_data(playlist)
+
+    assert saved.pairs("favorites") == [("A", "http://x/2")]
+    assert saved.pairs("recent_channels") == [("B", "http://x/1")]
+    # History says what was playing.
+    assert saved.settings.get_setting("last_channel_url") == "http://x/1"
+    assert playlist.locate("http://x/1", "", "").name == "B"
+    assert playlist.locate("http://x/1", "A", "News").url == "http://x/2"
+
+
+def test_a_twin_that_is_missing_once_keeps_both_saved_rows(saved):
+    saved.star(("A", "http://x/1"), ("A", "http://x/2"))
+    saved.played(("A", "http://x/1"), ("A", "http://x/2"))
+
+    saved.repository.relink_source_data(saved.playlist(("A", "http://x/3")))
+
+    assert saved.pairs("favorites") == [("A", "http://x/3"), ("A", "http://x/2")]
+    assert saved.pairs("recent_channels") == [("A", "http://x/1"), ("A", "http://x/3")]
+
+
+def test_nothing_to_move_does_not_wait_for_a_locked_database(saved, monkeypatch):
+    saved.star(("A", "http://x/1"))
+    monkeypatch.setattr("infra.db.sqlite_connection.BUSY_TIMEOUT_SECONDS", 0.1)
+    writer = sqlite3.connect(saved.db.db_path)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        assert saved.repository.relink_source_data(saved.playlist(("A", "http://x/1"))) == {}
+    finally:
+        writer.close()
+
+
+def test_random_playlists_never_lose_or_misfile_a_saved_row(tmp_path):
+    random_ = random.Random(20261228)
+    names, groups = ["A", "B", "C", "D", "E", "Unknown Channel"], ["News", "Sport"]
+    urls = [f"http://x/{number}" for number in range(9)]
+    saved = _Saved(tmp_path)
+    moved_rows = 0
+    for _ in range(150):
+        with saved.db.transaction() as conn:
+            conn.execute("DELETE FROM favorites")
+            conn.execute("DELETE FROM recent_channels")
+        for url in random_.sample(urls, random_.randint(1, 6)):
+            saved.favorites.add_favorite(
+                Channel(random_.choice(names), url, random_.choice(groups), playlist_path=saved.identity)
+            )
+        for url in random_.sample(urls, random_.randint(1, 6)):
+            channel = Channel(random_.choice(names), url, random_.choice(groups))
+            saved.history.record_channel(channel, saved.identity, random_.randint(1, 50))
+        # A shift of the saved rows themselves (with omissions), plus random entries.
+        rows = saved.rows("favorites")
+        shift = random_.randint(0, 2)
+        entries = [
+            (row["name"], row["group_name"], urls[(urls.index(row["url"]) + shift) % len(urls)])
+            for row in rows
+            if random_.random() < 0.8
+        ]
+        entries += [
+            (random_.choice(names), random_.choice(groups), random_.choice(urls)) for _ in range(random_.randint(0, 3))
+        ]
+        random_.shuffle(entries)
+        playlist = saved.playlist()
+        playlist.replace_channels([Channel(name, url, group) for name, group, url in entries])
+        before = {table: saved.rows(table) for table in ("favorites", "recent_channels")}
+
+        saved.repository.relink_source_data(playlist)
+
+        for table, old_rows in before.items():
+            new_rows = saved.rows(table)
+            assert len(new_rows) == len(old_rows)
+            assert [{**row, "url": ""} for row in new_rows] == [{**row, "url": ""} for row in old_rows]
+            assert len({row["url"] for row in new_rows}) == len(new_rows)
+            for old, new in zip(old_rows, new_rows, strict=True):
+                if new["url"] != old["url"]:
+                    moved_rows += 1
+                    assert (new["name"], new["group_name"], new["url"]) in entries
+                    assert new["name"] != "Unknown Channel"
+                    assert (old["name"], old["url"]) not in {(name, url) for name, _group, url in entries}
+    assert moved_rows > 50
+
+
+def test_a_failed_relink_write_changes_no_row_and_the_load_goes_on(
+    qapp, loaded_window, db_path, playlist_file, monkeypatch
+):
+    loaded_window._toggle_favorite(_channel(loaded_window, "News One"))
+    loaded_window._on_channel_selected(_channel(loaded_window, "Sport One"))
+    with SQLiteConnection(db_path=db_path).get_connection() as conn:
+        conn.execute("CREATE TRIGGER fail BEFORE UPDATE ON recent_channels BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+    toasts = []
+    monkeypatch.setattr(loaded_window, "show_notification", lambda message, *a, **k: toasts.append(message))
+
+    _rotate(playlist_file)
+    _reload(qapp, loaded_window, playlist_file)
+
+    assert _saved(loaded_window) == ([NEWS_URL], ["http://streams.example/sport-one"])
+    assert _channel(loaded_window, "News One").url == "http://streams.example/news-t2"
+    assert any("could not be updated" in message for message in toasts)
+
+
+def _write(path: Path, *entries: tuple[str, str]) -> None:
+    lines = [f'#EXTINF:-1 group-title="News",{name}\nhttp://streams.example/{token}\n' for name, token in entries]
+    path.write_text("#EXTM3U\n" + "".join(lines), encoding="utf-8")
+
+
+def test_reused_addresses_never_start_or_star_another_channel(qapp, loaded_window, playlist_file, played_urls):
+    _write(playlist_file, ("A", "1"), ("B", "2"))
+    _reload(qapp, loaded_window, playlist_file)
+    loaded_window._toggle_favorite(_channel(loaded_window, "B"))
+    loaded_window._on_channel_selected(_channel(loaded_window, "A"))
+    loaded_window._on_channel_selected(_channel(loaded_window, "B"))
+    loaded_window._zap_key = loaded_window._current_channel.identity_key()
+    stale = loaded_window.favorites_controller.get_favorites()[0]
+
+    _write(playlist_file, ("New", "1"), ("A", "2"), ("B", "3"))
+    _reload(qapp, loaded_window, playlist_file)
+
+    assert loaded_window._current_channel.url == loaded_window._zap_key[0] == "http://streams.example/3"
+    assert loaded_window._previous_channel.url == "http://streams.example/2"
+    starred = [
+        c.name
+        for c in loaded_window.playlist_controller.get_current_playlist().channels
+        if loaded_window._is_favorite(c)
+    ]
+    assert starred == ["B"]
+    loaded_window._on_channel_selected(stale)  # its address now belongs to A
+    assert played_urls[-1] == "http://streams.example/3"
 
 
 def test_unchanged_saved_rows_are_not_written(qapp, loaded_window, db_path, playlist_file):

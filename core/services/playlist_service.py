@@ -1,7 +1,5 @@
 import logging
 import os
-import re
-import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import CancelledError
 from pathlib import Path
@@ -18,6 +16,7 @@ from core.models import (
     PlaylistReference,
     PlaylistSourceType,
     category_group,
+    fold_text,
 )
 from core.redaction import redact_identity, redact_text, redact_url
 from infra.db.playlist_repository import PlaylistRepository
@@ -26,38 +25,6 @@ from infra.providers.xtream_client import XtreamClient
 
 logger = logging.getLogger(__name__)
 
-# What separates a word from a number ("RTL 4", "RTL-4"). Two numbers stay apart: "2 4" is not "24".
-_LETTER_DIGIT_GAP = re.compile(r"(?<=[^\W\d_])[\s._-]+(?=\d)|(?<=\d)[\s._-]+(?=[^\W\d_])")
-
-
-# Letters NFKD does not take apart, as people type them without that keyboard.
-_PLAIN_LETTERS = str.maketrans(
-    {
-        "ł": "l",
-        "ø": "o",
-        "đ": "d",
-        "ð": "d",
-        "ħ": "h",
-        "ŧ": "t",
-        "ŋ": "n",
-        "ı": "i",  # noqa: RUF001  (the dotless i is meant)
-        "æ": "ae",
-        "œ": "oe",
-        "þ": "th",
-    }
-)
-_UNDECOMPOSED = re.compile(f"[{''.join(map(chr, _PLAIN_LETTERS))}]")
-
-
-def _fold(text: str) -> str:
-    """``text`` as search compares it: without accents, case, or a gap between a word and its number."""
-    if not text.isascii():
-        text = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
-    text = text.casefold()
-    if _UNDECOMPOSED.search(text):
-        text = text.translate(_PLAIN_LETTERS)
-    return _LETTER_DIGIT_GAP.sub("", text)
-
 
 def _index_for_search(playlist: Playlist) -> dict[int, str]:
     if not playlist.search_texts:
@@ -65,8 +32,8 @@ def _index_for_search(playlist: Playlist) -> dict[int, str]:
         for channel in playlist.channels:
             group = groups.get(channel.group)
             if group is None:
-                group = groups[channel.group] = _fold(channel.group or "Uncategorized")
-            playlist.search_texts[id(channel)] = f"{_fold(channel.name)}\n{group}"
+                group = groups[channel.group] = fold_text(channel.group or "Uncategorized")
+            playlist.search_texts[id(channel)] = f"{fold_text(channel.name)}\n{group}"
     return playlist.search_texts
 
 
@@ -178,16 +145,13 @@ class PlaylistService:
                 raise
 
     def relink_saved_rows(self, playlist: Playlist) -> None:
-        """Move favorites and history whose stream URL the loaded source has changed."""
+        """Move favorites and history whose channel an M3U source now lists under another stream URL."""
         playlist.relinked_urls = self.repository.relink_source_data(playlist)
 
     def _prepare_relink(self, playlist: Playlist) -> None:
         """Index names on the loading thread when ``relink_saved_rows`` is going to need them."""
-        identities = [playlist.source_path]
-        if playlist.replaced_reference:
-            identities.append(playlist.replaced_reference.source_identity)
         try:
-            if self.repository.has_unlisted_data(identities, playlist):
+            if self.repository.has_displaced_data(playlist):
                 playlist.find_namesake("", "")
         except Exception as exc:  # only a head start: the load must not fail over it
             logger.debug("Could not prepare the saved data check: %s", type(exc).__name__)
@@ -220,7 +184,7 @@ class PlaylistService:
     def query_channels(self, playlist: Playlist, query: ChannelQuery) -> list[Channel]:
         selected_category = query.category or ALL_CATEGORIES
         # A separator at a word's edge is gone from the names once folded ("NPO 1 - Extra", "rtl-").
-        words = [word for word in (_fold(part).strip("._-") for part in query.text.split()) if word]
+        words = [word for word in (fold_text(part).strip("._-") for part in query.text.split()) if word]
 
         if selected_category == ALL_CATEGORIES:
             channels = list(playlist.channels)

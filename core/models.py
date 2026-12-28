@@ -1,5 +1,6 @@
 import os
 import re
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
@@ -11,6 +12,40 @@ from core.errors import ValidationError
 
 # A server address typed without a scheme: host or [IPv6], optional port, then nothing, a path or a query.
 _BARE_HOST_RE = re.compile(r"(\[[0-9a-fA-F:.%]+\]|[^\s/:?#\[\]]+)(:\d+)?([/?#]|$)")
+
+
+# The name the M3U parser gives an entry without one; it does not say which channel an entry is.
+UNTITLED_CHANNEL_NAME = "Unknown Channel"
+
+# What separates a word from a number ("RTL 4", "RTL-4"). Two numbers stay apart: "2 4" is not "24".
+_LETTER_DIGIT_GAP = re.compile(r"(?<=[^\W\d_])[\s._-]+(?=\d)|(?<=\d)[\s._-]+(?=[^\W\d_])")
+# Letters NFKD does not take apart, as people type them without that keyboard.
+_PLAIN_LETTERS = str.maketrans(
+    {
+        "ł": "l",
+        "ø": "o",
+        "đ": "d",
+        "ð": "d",
+        "ħ": "h",
+        "ŧ": "t",
+        "ŋ": "n",
+        "ı": "i",  # noqa: RUF001  (the dotless i is meant)
+        "æ": "ae",
+        "œ": "oe",
+        "þ": "th",
+    }
+)
+_UNDECOMPOSED = re.compile(f"[{''.join(map(chr, _PLAIN_LETTERS))}]")
+
+
+def fold_text(text: str) -> str:
+    """``text`` as search compares it: without accents, case, or a gap between a word and its number."""
+    if not text.isascii():
+        text = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    text = text.casefold()
+    if _UNDECOMPOSED.search(text):
+        text = text.translate(_PLAIN_LETTERS)
+    return _LETTER_DIGIT_GAP.sub("", text)
 
 
 # The category filter value for "every channel"; also what settings have always stored for it.
@@ -297,8 +332,10 @@ class Playlist:
     search_texts: dict[int, str] = field(default_factory=dict, repr=False, compare=False)
     # Old to new stream URL of the saved rows that were moved to it after this load.
     relinked_urls: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
-    # (name, group) to its one channel, or None when several URLs carry it; built when first needed.
+    # (name, group) to its one channel, or None when several URLs carry it; built when first needed,
+    # together with every listed (url, name).
     _namesakes: dict[tuple[str, str], Channel | None] | None = field(default=None, repr=False, compare=False)
+    _url_names: set[tuple[str, str]] = field(default_factory=set, repr=False, compare=False)
 
     def __post_init__(self):
         self._rebuild_indexes()
@@ -351,6 +388,19 @@ class Playlist:
 
     def find_namesake(self, name: str, group: str) -> Channel | None:
         """The channel called ``name`` in ``group``, only if there is no doubt which one it is."""
+        if not name or name == UNTITLED_CHANNEL_NAME:
+            return None
+        return self._index_names().get((name, group))
+
+    def lists(self, url: str, name: str) -> bool:
+        """Whether an entry at ``url`` is called ``name``."""
+        last = self.get_channel_by_url(url)
+        if last is None or last.name == name:
+            return last is not None
+        self._index_names()
+        return (url, name) in self._url_names
+
+    def _index_names(self) -> dict[tuple[str, str], Channel | None]:
         if self._namesakes is None:
             index: dict[tuple[str, str], Channel | None] = {}
             for channel in self.channels:
@@ -358,12 +408,22 @@ class Playlist:
                 first = index.setdefault(key, channel)
                 if first is not None and first.url != channel.url:
                     index[key] = None
+            self._url_names = {(channel.url, channel.name) for channel in self.channels}
             self._namesakes = index
-        return self._namesakes.get((name, group)) if name else None
+        return self._namesakes
 
     def locate(self, url: str, name: str, group: str) -> Channel | None:
-        """A remembered channel as this source lists it now, whose stream URL may have changed."""
-        return self.find_channel(self.relinked_urls.get(url, url), name, group) or self.find_namesake(name, group)
+        """A remembered channel as this source lists it now, whose stream URL may have changed.
+
+        A stream URL can be reused for another channel, so a name that is listed once elsewhere
+        wins over it. Without a name the URL decides, and where its saved channel has gone.
+        """
+        if not name:
+            return self.find_channel(self.relinked_urls.get(url, url), name, group)
+        here = self.find_channel(url, name, group)
+        if here is not None and here.name == name:
+            return here
+        return self.find_namesake(name, group) or here
 
 
 @dataclass

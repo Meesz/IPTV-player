@@ -6,11 +6,12 @@ from core.models import Playlist, PlaylistReference, PlaylistSourceType, XtreamC
 from core.redaction import redact_identity
 from infra.db.source_data import (
     Rebind,
+    apply_relink,
     count_source_data,
     delete_source_data,
-    has_unlisted_data,
+    has_displaced_data,
     move_source_data,
-    relink_source_data,
+    plan_relink,
 )
 from infra.db.sqlite_connection import SQLiteConnection
 
@@ -60,14 +61,23 @@ class PlaylistRepository:
                 "Your favorites and history could not be moved to the updated source. Reload it to try again."
             ) from exc
 
-    def has_unlisted_data(self, identities: list[str], playlist: Playlist) -> bool:
+    def has_displaced_data(self, playlist: Playlist) -> bool:
         with self.db.get_connection() as conn:
-            return has_unlisted_data(conn, identities, playlist)
+            return has_displaced_data(conn, playlist)
 
     def relink_source_data(self, playlist: Playlist) -> dict[str, str]:
+        """Move saved rows to their channels' new URLs and return ``{old URL: new URL}``. M3U only."""
+        reference = playlist.source_reference
+        if reference is not None and reference.source_type == PlaylistSourceType.XTREAM:
+            return {}  # its stream URLs are rebuilt from the account
         try:
-            with self.db.transaction() as conn:
-                return relink_source_data(conn, playlist)
+            with self.db.get_connection() as conn:
+                plan = plan_relink(conn, playlist)
+            if plan.writes:  # only then is the write lock needed
+                with self.db.transaction() as conn:
+                    plan = plan_relink(conn, playlist)
+                    apply_relink(conn, plan)
+            return plan.urls
         except Exception as exc:
             logger.error("Failed to update saved stream addresses: %s", type(exc).__name__)
             raise RepositoryError(
