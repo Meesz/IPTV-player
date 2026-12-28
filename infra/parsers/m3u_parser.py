@@ -1,4 +1,3 @@
-import hashlib
 import logging
 import os
 import re
@@ -8,7 +7,7 @@ from pathlib import Path
 from urllib.parse import unquote, urljoin
 
 from core.errors import ParsingError
-from core.models import Channel, ParseWarning, Playlist
+from core.models import UNTITLED_CHANNEL_NAME, Channel, ParseWarning, Playlist
 
 logger = logging.getLogger(__name__)
 
@@ -60,13 +59,12 @@ class M3UParser:
 
         try:
             payload = file_path.read_bytes()
-            file_path_hash = hashlib.md5(payload).hexdigest()
         except OSError as exc:
             raise ParsingError(f"Could not read playlist file: {file_path}") from exc
 
         lines = M3UParser._decode_lines(payload, file_path)
         warnings: list[ParseWarning] = []
-        playlist = Playlist(source_path=str(file_path), source_hash=file_path_hash)
+        playlist = Playlist(source_path=str(file_path))
         start = M3UParser._read_header(lines, playlist, warnings)
 
         directory = str(file_path.absolute().parent)
@@ -80,7 +78,7 @@ class M3UParser:
 
         if M3UParser._read_entries(lines, start, playlist, warnings, resolve, cancel_callback):
             source = source_url or str(file_path.absolute())
-            playlist = Playlist(source_path=str(file_path), source_hash=file_path_hash)
+            playlist = Playlist(source_path=str(file_path))
             playlist.add_channel(Channel(name=source_name or file_path.stem, url=source, group="Uncategorized"))
             return playlist
 
@@ -221,12 +219,11 @@ class M3UParser:
 
         attrs = M3UParser._parse_attributes(attrs_blob)
         return {
-            "name": raw_name.strip() or attrs.get("tvg-name") or "Unknown Channel",
+            "name": raw_name.strip() or attrs.get("tvg-name") or UNTITLED_CHANNEL_NAME,
             "group": attrs.get("group-title", ""),
             "logo": attrs.get("tvg-logo", ""),
             "epg_id": attrs.get("tvg-id", ""),
             "channel_number": attrs.get("tvg-chno", ""),
-            "time_shift": attrs.get("tvg-shift", ""),
             "attributes": "yes" if attrs else "",
         }
 
@@ -282,10 +279,6 @@ class M3UParser:
             if entry["channel_number"]:
                 channel.channel_number = M3UParser._parse_int_field(
                     entry["channel_number"], field_name="tvg-chno", warnings=warnings, context=channel.name[:80]
-                )
-            if entry["time_shift"]:
-                channel.time_shift = M3UParser._parse_int_field(
-                    entry["time_shift"], field_name="tvg-shift", warnings=warnings, context=channel.name[:80]
                 )
             playlist.add_channel(channel)
         except Exception as exc:

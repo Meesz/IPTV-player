@@ -1,9 +1,10 @@
 import logging
 import re
+from typing import Any, cast
 
 from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QGuiApplication, QKeyEvent
-from PyQt6.QtWidgets import QApplication, QFrame, QLabel, QStackedLayout, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QApplication, QBoxLayout, QFrame, QLabel, QStackedLayout, QVBoxLayout, QWidget
 
 from infra.playback.vlc_backend import VLCBackend
 
@@ -197,17 +198,18 @@ class PlayerWidget(QFrame):
 
         success, error = VLCBackend.initialize()
         self.vlc_available = success
-        self.vlc = None
-        self.instance = None
-        self.player = None
+        self.vlc: Any = None
+        self.instance: Any = None
+        self.player: Any = None
         self.current_state = "idle"
         self.is_fullscreen = False
-        self.current_url = None
+        self.current_url: str | None = None
         self.fullscreen_window: FullscreenPlayerWindow | None = None
-        self.normal_parent = None
-        self.normal_layout = None
-        self.normal_index = None
-        self.normal_stretch = None
+        # Where the widget sat before fullscreen.
+        self.normal_parent: QWidget | None = None
+        self.normal_layout: QBoxLayout | None = None
+        self.normal_index = 0
+        self.normal_stretch = 0
         self._embedding_warning = ""
         self._embedding_available = True
         self._last_bind_result: tuple[bool, str | None] | None = None
@@ -224,7 +226,6 @@ class PlayerWidget(QFrame):
         self._message = _IDLE_TEXT  # the player's own message, to go back to
         self._generation = 0
         self._start_pending = False
-        self._paused = False
         self._reset_watchdog_counters()
 
         self.reconnect_timer = QTimer(self)
@@ -266,7 +267,9 @@ class PlayerWidget(QFrame):
 
         self.event_handler = MediaEventHandler(self.player)
         # Queued: VLC may fire events inside our own libvlc calls, and handlers call libvlc.
-        self.event_handler.vlc_event.connect(self._on_vlc_event, Qt.ConnectionType.QueuedConnection)
+        # The PyQt6 stubs leave out connect()'s connection type argument.
+        queued = Qt.ConnectionType.QueuedConnection
+        self.event_handler.vlc_event.connect(self._on_vlc_event, queued)  # type: ignore[call-arg]
 
         self._setup_player()
 
@@ -429,10 +432,9 @@ class PlayerWidget(QFrame):
         self._set_state("connecting", "Preparing live stream")
 
     def _start(self) -> None:
-        url = self.current_url
+        url = self.current_url or ""  # every caller has set it
         self._generation += 1
         self._reset_watchdog_counters()
-        self._paused = False
         self._show_connecting()
         try:
             media = self.instance.media_new(url)
@@ -515,11 +517,6 @@ class PlayerWidget(QFrame):
         except Exception as exc:
             # str(exc) may echo the stream URL, so only the type is logged.
             logger.warning("VLC %s failed during shutdown: %s", name, type(exc).__name__)
-
-    def pause(self) -> None:
-        if self.vlc_available and self.player:
-            self.player.pause()
-            self._paused = not self._paused
 
     def retry_now(self) -> bool:
         if not self.current_url or not self.player:
@@ -641,7 +638,7 @@ class PlayerWidget(QFrame):
         self._stable_ticks = 0
 
     def _on_watchdog_tick(self) -> None:
-        if self.player is None or self._paused:
+        if self.player is None:
             return
         if not self._has_played:
             self._waiting_ticks += 1
@@ -754,10 +751,9 @@ class PlayerWidget(QFrame):
         # Read before reparenting: fullscreen belongs on the screen the window is on.
         top_level = self.window()
         screen = top_level.screen() if top_level else None
-        self.normal_parent = self.parent()
-        # A widget's parent is always a QWidget, so parentWidget() is the same object as parent().
-        parent_widget = self.parentWidget()
-        self.normal_layout = parent_widget.layout() if parent_widget else None
+        self.normal_parent = self.parentWidget()
+        # The player only ever sits in a box layout.
+        self.normal_layout = cast("QBoxLayout | None", self.normal_parent.layout() if self.normal_parent else None)
         # QLayout defines __len__, so an empty layout is falsy; compare with None explicitly.
         if self.normal_layout is not None:
             self.normal_index = self.normal_layout.indexOf(self)
@@ -798,7 +794,7 @@ class PlayerWidget(QFrame):
             self.fullscreen_window.hide()
         self.setParent(self.normal_parent)
         # The layout is empty here (we removed ourselves), so a truthiness check would skip re-inserting.
-        if self.normal_layout is not None and self.normal_index is not None:
+        if self.normal_layout is not None:
             self.normal_layout.insertWidget(self.normal_index, self, stretch=self.normal_stretch)
 
         self.show()

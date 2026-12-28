@@ -294,7 +294,8 @@ def test_random_playlists_never_lose_or_misfile_a_saved_row(tmp_path):
         ]
         random_.shuffle(entries)
         playlist = saved.playlist()
-        playlist.replace_channels([Channel(name, url, group) for name, group, url in entries])
+        for name, group, url in entries:
+            playlist.add_channel(Channel(name, url, group))
         before = {table: saved.rows(table) for table in ("favorites", "recent_channels")}
 
         saved.repository.relink_source_data(playlist)

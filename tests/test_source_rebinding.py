@@ -125,7 +125,7 @@ def test_missing_file_blocks_loading_but_not_saving_or_removing(library, tmp_pat
         with pytest.raises(ValidationError, match="Playlist file not found"):
             check(reference)
 
-    library.playlists.remove_playlist_reference(reference)
+    library.playlists.import_playlists([other], previous_identities={})
     assert [item.name for item in library.playlists.get_saved_playlists()] == ["Remote"]
 
 
@@ -240,7 +240,7 @@ def test_removal_deletes_saved_data_of_that_source_only(library):
         library.add(reference)
     assert library.playlists.source_data_counts(doomed) == (2, 2)
 
-    library.playlists.remove_playlist_reference(doomed)
+    library.playlists.import_playlists([kept, imported_out], previous_identities={})
     # Without a mapping an import cannot tell a removal from an edit, so it deletes nothing.
     library.playlists.import_playlists([kept])
     assert library.playlists.source_data_counts(imported_out) == (2, 2)
@@ -270,7 +270,7 @@ def test_failed_removal_or_import_changes_nothing(library, event, action):
 
     with pytest.raises(RepositoryError):
         if action == "remove":
-            library.playlists.remove_playlist_reference(doomed)
+            library.playlists.import_playlists([edited], previous_identities={})
         else:
             library.playlists.import_playlists(
                 [edited_to], previous_identities={edited.source_identity: edited_to.source_identity}

@@ -112,15 +112,6 @@ class PlaylistService:
     def save_playlist_reference(self, reference: PlaylistReference) -> None:
         self.repository.upsert_playlist(self._normalize_reference(reference))
 
-    def remove_playlist_reference(
-        self,
-        source: PlaylistReference | str,
-        is_url: bool | None = None,
-    ) -> None:
-        """Remove a source together with its favorites and history."""
-        reference = self._resolve_reference(source, is_url=is_url)
-        self.repository.delete_playlist(self._normalize_reference(reference).source_identity)
-
     def source_data_counts(
         self,
         source: PlaylistReference | str,

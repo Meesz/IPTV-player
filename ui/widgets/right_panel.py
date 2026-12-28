@@ -440,10 +440,6 @@ class RightPanel(QFrame):
         self.copy_url_button.setEnabled(False)
         self._set_button_label(self.copy_url_button, COPY_URL_LABEL)
 
-    def set_stream_url(self, url: str) -> None:
-        self._current_stream_url = url
-        self.copy_url_button.setEnabled(bool(url))
-
     @property
     def current_stream_url(self) -> str:
         return self._current_stream_url

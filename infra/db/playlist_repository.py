@@ -188,19 +188,6 @@ class PlaylistRepository:
             logger.error("Failed to upsert playlist %s: %s", redact_identity(playlist.source_identity), exc)
             raise RepositoryError("Failed to upsert playlist") from exc
 
-    def delete_playlist(self, identity: str) -> None:
-        """Remove a source together with its favorites and history."""
-        try:
-            with self.db.transaction() as conn:
-                delete_source_data(conn, [identity])
-                conn.execute(
-                    "DELETE FROM playlists WHERE source_identity = ?",
-                    (identity,),
-                )
-        except Exception as exc:
-            logger.error("Failed to delete playlist %s: %s", redact_identity(identity), exc)
-            raise RepositoryError("Failed to delete playlist") from exc
-
     def get_playlist_by_identity(self, identity: str) -> PlaylistReference | None:
         try:
             with self.db.get_connection() as conn:

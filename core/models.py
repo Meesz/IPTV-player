@@ -162,7 +162,6 @@ class Channel:
     logo: str = ""
     epg_id: str = ""
     channel_number: int = 0
-    time_shift: int = 0
     playlist_path: str = ""
     last_played_at: int | None = None
     id: int | None = None
@@ -314,10 +313,8 @@ class Playlist:
     name: str = "Unnamed Playlist"
     source_path: str = ""
     source_reference: PlaylistReference | None = None
-    source_hash: str = ""
     channels: list[Channel] = field(default_factory=list)
     parse_warnings: list[ParseWarning] = field(default_factory=list)
-    last_updated: int | None = None
     epg_url: str = ""  # guide URL advertised by the playlist header
     # The reference that was loaded, when the load changed its identity (HTTP upgraded to HTTPS).
     replaced_reference: PlaylistReference | None = None
@@ -338,10 +335,6 @@ class Playlist:
     _url_names: set[tuple[str, str]] = field(default_factory=set, repr=False, compare=False)
 
     def __post_init__(self):
-        self._rebuild_indexes()
-
-    def replace_channels(self, channels: list[Channel]) -> None:
-        self.channels = channels
         self._rebuild_indexes()
 
     def add_channel(self, channel: Channel) -> None:

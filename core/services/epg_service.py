@@ -122,11 +122,6 @@ class EPGService:
             logger.error("Unexpected EPG URL load failure (%s): %s", redact_url(url), redact_text(str(exc)))
             raise
 
-    def clear_epg(self) -> None:
-        self._channels = {}
-        self._last_warnings = []
-        self.repository.clear()
-
     def get_program_for_channel(self, channel_id: str, current_time=None) -> Program | None:
         current_time = self._normalize_time(current_time)
         loaded = self._channels.get(normalize_guide_id(channel_id))

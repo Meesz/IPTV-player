@@ -468,7 +468,6 @@ def test_m3u_parser_collects_warnings_without_dropping_valid_channels(tmp_path):
     assert len(parsed.channels) == 1
     assert parsed.channels[0].name == "News Channel"
     assert parsed.channels[0].channel_number == 0
-    assert parsed.channels[0].time_shift == 0
     assert {warning.code for warning in parsed.parse_warnings} == {
         "orphan_stream_url",
         "invalid_numeric_attribute",

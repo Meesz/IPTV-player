@@ -80,14 +80,6 @@ class Themes:
     }
 
     @classmethod
-    def get_dark_theme(cls) -> str:
-        return cls.stylesheet("dark")
-
-    @classmethod
-    def get_light_theme(cls) -> str:
-        return cls.stylesheet("light")
-
-    @classmethod
     def tokens(cls, mode: str) -> dict:
         return cls._LIGHT if mode == "light" else cls._DARK
 

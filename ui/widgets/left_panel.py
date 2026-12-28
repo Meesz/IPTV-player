@@ -246,25 +246,6 @@ class LeftPanel(QFrame):
         self.tabs.setCurrentIndex(0)
         self.search_bar.setFocus()
 
-    def add_channels(
-        self,
-        channels: list[Channel],
-        *,
-        current_programs: dict[str, Program] | None = None,
-        show_now_playing: bool = True,
-        favorites: set[tuple[str, str]] | None = None,
-        current_channel_key: tuple[str, str] | None = None,
-    ) -> None:
-        self.set_channel_results(
-            channels,
-            current_programs=current_programs,
-            show_now_playing=show_now_playing,
-            favorites=favorites,
-            current_channel_key=current_channel_key,
-            empty_title=_EMPTY_CHANNELS_TITLE,
-            empty_detail=_EMPTY_CHANNELS_DETAIL,
-        )
-
     def set_channel_results(  # noqa: PLR0913  (keyword-only options of one refill)
         self,
         channels: list[Channel],

@@ -19,7 +19,6 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QLabel,
     QLineEdit,
-    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMenuBar,
@@ -620,12 +619,7 @@ class MainWindow(QMainWindow):
                     referrer=source.http_referrer,
                 )
                 if self._current_channel.url != before_url:  # what the next start resumes
-                    self.settings_controller.save_settings(
-                        {
-                            "last_channel_url": self._current_channel.url,
-                            "last_channel_group": self._current_channel.group,
-                        }
-                    )
+                    self.settings_controller.save_settings({"last_channel_url": self._current_channel.url})
             else:
                 self._release_current_channel()
         # A guide still downloading for another source must not replace this one's.
@@ -811,9 +805,9 @@ class MainWindow(QMainWindow):
             self._on_channel_selected(payload)
 
     def _on_channel_selected(self, payload) -> None:
-        channel = self._extract_channel(payload)
-        if channel is None:
+        if not isinstance(payload, Channel):
             return
+        channel = payload
 
         if channel.playlist_path and channel.playlist_path != self._active_playlist_path:
             reference = self._read(
@@ -859,12 +853,7 @@ class MainWindow(QMainWindow):
             self._zap_key, self._recent_walk = None, []
         self._start_player(channel)
         self._refresh_favorite_button()
-        self.settings_controller.save_settings(
-            {
-                "last_channel_url": channel.url,
-                "last_channel_group": channel.group,
-            }
-        )
+        self.settings_controller.save_settings({"last_channel_url": channel.url})
         if self._active_playlist_path:
             self.history_controller.record_channel(channel, self._active_playlist_path)
         self.left_panel.highlight_channel(channel)  # after history, so Recent already has the row
@@ -876,16 +865,6 @@ class MainWindow(QMainWindow):
         self.right_panel.player_widget.play(
             channel.url, user_agent=source.http_user_agent, referrer=source.http_referrer
         )
-
-    @staticmethod
-    def _extract_channel(payload) -> Channel | None:
-        if isinstance(payload, Channel):
-            return payload
-        if isinstance(payload, QListWidgetItem):
-            channel = payload.data(Qt.ItemDataRole.UserRole)
-            if isinstance(channel, Channel):
-                return channel
-        return None
 
     def _update_epg(self, channel_id: str) -> Program | None:
         program, upcoming, has_guide = None, [], False
@@ -1049,7 +1028,8 @@ class MainWindow(QMainWindow):
             QMessageBox.StandardButton.Cancel,
         )
         if answer == QMessageBox.StandardButton.Yes:
-            self._recent_walk = []
+            self._previous_channel = None
+            self._zap_key, self._recent_walk = None, []
             self.history_controller.clear()
 
     def _on_sort_mode_changed(self, *_args) -> None:

@@ -1,22 +1,16 @@
 # STATUS
 
 ## Current goal
-Close the "defusedxml" open item (branch `chore/defusedxml`, PR against `main`).
-Decision (2026-11-06): no defusedxml. Rely on expat's own protection, add a version guard and tests.
+Full audit and fix on branch `chore/defusedxml` (needs a new PR against `main`; PR #45 is merged).
 
 ## Done
-- mypy-zero: PR #44 merged to `main` (merge `949dbe6`); CI ratchet `MYPY_MAX_ERRORS` is 0.
-- Measured: the stdlib EPG parser already rejects billion-laughs and quadratic-blowup payloads
-  (expat 2.10 amplification limit) and external entities (ElementTree never resolves them).
-  defusedxml 0.7.1 made a 40 MB guide parse ~22% slower (3.09 s → 3.78 s, pure-Python parser).
-- `infra/parsers/epg_parser.py`: refuses to parse on expat < 2.4.1 (`_MIN_EXPAT_VERSION`).
-- `tests/test_epg_and_settings_robustness.py`: three attack payloads + version-guard test.
-- `docs/architecture.md` (EPG section) documents why defusedxml is not used.
+- Fixes for loading, saved data, guide, logos, playback, keyboard use, appearance, dead code and docs.
+- No defusedxml: expat's own protection plus a version guard and tests.
+- `mypy --check-untyped-defs app core infra ui` is clean.
 
 ## Next steps
-1. Merge the defusedxml PR once CI is green.
-2. Optional: enable mypy `--check-untyped-defs` (notes at `ui/dialogs/playlist_manager_dialog.py:87`,
-   `ui/widgets/left_panel.py:206`).
+1. Review, commit and open the PR.
+2. Optional: add `--check-untyped-defs` to CI.
 3. Larger: move Xtream passwords to the OS keychain (see `docs/roadmap.md` Medium-Term).
 
 ## Open decisions

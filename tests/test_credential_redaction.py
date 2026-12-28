@@ -88,9 +88,6 @@ def test_epg_url_failure_redacts_password_in_log(monkeypatch, caplog):
         def save_all(self, _programs_by_channel, **_kwargs):
             raise RepositoryError("database is locked")
 
-        def clear(self):
-            return None
-
     service = EPGService(_FailingRepo())  # type: ignore[arg-type]
 
     class _Resp:
@@ -189,9 +186,6 @@ def test_epg_url_failure_redacts_basic_auth_in_log(monkeypatch, caplog):
 
 class _NoopRepo:
     def save_all(self, _programs_by_channel, **_kwargs):
-        return None
-
-    def clear(self):
         return None
 
 
@@ -366,8 +360,6 @@ def test_repository_error_log_does_not_leak_identity_secret(caplog):
     with caplog.at_level(logging.DEBUG), pytest.raises(RepositoryError):
         repo.get_playlist_by_identity(identity)
     with caplog.at_level(logging.DEBUG), pytest.raises(RepositoryError):
-        repo.delete_playlist(identity)
-    with caplog.at_level(logging.DEBUG), pytest.raises(RepositoryError):
         repo.update_playlist_metadata(identity, channel_count=1, last_loaded_at="", last_status="ok")
 
     assert "Failed to load playlist" in caplog.text
@@ -378,9 +370,6 @@ def test_epg_unexpected_failure_log_redacts_exception_text(monkeypatch, caplog):
     class _LeakyRepo:
         def save_all(self, _programs_by_channel, **_kwargs):
             raise RuntimeError(f"boom at http://h/x?password={_SECRET}")
-
-        def clear(self):
-            return None
 
     class _Resp:
         headers: dict[str, str] = {}

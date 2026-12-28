@@ -164,7 +164,7 @@ def test_deleted_xtream_entry_does_not_fall_back_to_previous_file(qapp, tmp_path
     stack.settings_controller.save_active_playlist(_file_reference(tmp_path))
     xtream = _xtream_reference()
     _persist_active_playlist(stack, xtream)
-    stack.playlist_service.remove_playlist_reference(xtream)
+    stack.playlist_service.import_playlists([], previous_identities={})
 
     restarted = _Stack(db_path)
     started = []

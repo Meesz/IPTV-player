@@ -159,7 +159,7 @@ def test_epg_widget_status_messages_replace_the_list(qapp):
 @pytest.mark.parametrize("width", [520, 600])
 def test_long_channel_title_is_elided_to_label_width(qapp, no_vlc, width):
     panel = RightPanel()
-    panel.setStyleSheet(Themes.get_dark_theme())
+    panel.setStyleSheet(Themes.stylesheet("dark"))
     panel.resize(width, 700)
     panel.show()
     qapp.processEvents()
@@ -275,7 +275,7 @@ def test_source_context_without_playlist_is_not_ready_to_play(qapp, no_vlc):
 
 def test_long_program_title_keeps_its_time_range(qapp, no_vlc):
     panel = RightPanel()
-    panel.setStyleSheet(Themes.get_dark_theme())
+    panel.setStyleSheet(Themes.stylesheet("dark"))
     panel.resize(520, 700)
     panel.show()
     qapp.processEvents()
@@ -295,7 +295,7 @@ def test_long_program_title_keeps_its_time_range(qapp, no_vlc):
 
 def test_program_description_is_clamped_to_two_lines_with_ellipsis(qapp, no_vlc):
     panel = RightPanel()
-    panel.setStyleSheet(Themes.get_dark_theme())
+    panel.setStyleSheet(Themes.stylesheet("dark"))
     panel.resize(520, 700)
     panel.show()
     qapp.processEvents()
@@ -328,7 +328,7 @@ def test_epg_widget_defaults_to_neutral_copy(qapp):
 @pytest.mark.parametrize(("width", "height"), [(600, 640), (960, 700)])
 def test_right_panel_is_video_first_without_control_overlap(qapp, no_vlc, width, height):
     panel = RightPanel()
-    panel.setStyleSheet(Themes.get_dark_theme())
+    panel.setStyleSheet(Themes.stylesheet("dark"))
     panel.resize(width, height)
     panel.show()
     qapp.processEvents()
@@ -352,7 +352,7 @@ def test_right_panel_is_video_first_without_control_overlap(qapp, no_vlc, width,
 @pytest.mark.parametrize(("width", "height", "rows"), [(390, 760, 5), (340, 560, 4)])
 def test_left_panel_gives_the_channel_list_the_height(qapp, width, height, rows):
     panel = LeftPanel()
-    panel.setStyleSheet(Themes.get_dark_theme())
+    panel.setStyleSheet(Themes.stylesheet("dark"))
     channels = [Channel(name=f"Channel {i}", url=f"http://x/{i}", group="News") for i in range(30)]
     panel.set_channel_results(channels)
     panel.resize(width, height)
@@ -629,7 +629,7 @@ def test_playlist_manager_has_a_single_accent_button(qapp):
 def test_playlist_manager_buttons_do_not_overlap(qapp, mode):
     # Scoped to the dialog: an app-wide stylesheet re-polishes every live widget.
     dialog = _manager_with_playlist()
-    dialog.setStyleSheet(Themes.get_dark_theme() if mode == "dark" else Themes.get_light_theme())
+    dialog.setStyleSheet(Themes.stylesheet(mode))
     dialog.show()
     qapp.processEvents()
     row = [dialog.add_button, dialog.edit_button, dialog.remove_button, dialog.test_button]

@@ -126,14 +126,6 @@ class EPGRepository:
         """The ID as given (caches from older versions) and as ``save_all`` now stores it."""
         return channel_id.strip(), normalize_guide_id(channel_id)
 
-    def clear(self) -> None:
-        try:
-            with self.db.transaction() as conn:
-                conn.execute("DELETE FROM epg_data")
-        except Exception as exc:
-            logger.error("Failed to clear EPG data: %s", exc)
-            raise RepositoryError("Failed to clear EPG cache") from exc
-
     def get_current_program(
         self,
         channel_id: str,

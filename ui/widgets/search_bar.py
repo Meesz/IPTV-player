@@ -1,11 +1,9 @@
 from PyQt6.QtCore import QTimer, pyqtSignal
 from PyQt6.QtWidgets import QLineEdit
 
-from ui.styles.styles import SearchBarStyle
-
 
 class SearchBar(QLineEdit):
-    """Custom search bar widget with modern styling."""
+    """Search field that reports its text after a short pause in typing."""
 
     search_changed = pyqtSignal(str)
 
@@ -15,7 +13,6 @@ class SearchBar(QLineEdit):
         self.setPlaceholderText("Search channels or groups")
         self.setClearButtonEnabled(True)
         self.setAccessibleName("Search channels")
-        self.setStyleSheet(SearchBarStyle.SEARCH_BAR)
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(200)

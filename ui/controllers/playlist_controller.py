@@ -61,13 +61,6 @@ class PlaylistController(QObject):
     def get_current_playlist(self) -> Playlist | None:
         return self.service.current_playlist
 
-    def get_channels_by_category(self, category: str):
-        if self.service.current_playlist:
-            if category == "All":
-                return self.service.current_playlist.channels
-            return self.service.current_playlist.get_channels_by_category(category)
-        return []
-
     def unload_current_playlist(self) -> None:
         self.service.set_current_playlist(None)
 
@@ -148,13 +141,6 @@ class PlaylistController(QObject):
     def get_saved_playlist_by_identity(self, identity: str) -> PlaylistReference | None:
         return self.service.get_saved_playlist_by_identity(identity)
 
-    def remove_saved_playlist(self, source: PlaylistReference | str, is_url: bool | None = None) -> None:
-        try:
-            self.service.remove_playlist_reference(source, is_url=is_url)
-        except Exception as exc:
-            logger.exception("Failed to remove saved playlist")
-            self.error_occurred.emit(str(exc))
-
     def import_playlists(
         self,
         playlists: list[PlaylistReference],
@@ -181,12 +167,6 @@ class PlaylistController(QObject):
         except (ValidationError, RepositoryError) as exc:
             logger.warning("Could not count the saved data of a source: %s", type(exc).__name__)
             return None
-
-    def validate_playlist_reference(self, reference: PlaylistReference) -> PlaylistReference | None:
-        validated, error = self.validate_playlist_reference_detailed(reference)
-        if not validated and error:
-            self.error_occurred.emit(error)
-        return validated
 
     def validate_playlist_reference_detailed(
         self,

@@ -320,7 +320,6 @@ def test_player_without_vlc_initialises_and_ignores_controls(qapp, monkeypatch):
     try:
         assert widget.current_url is None
         widget.play(SECRET_STREAM_URL)
-        widget.pause()
         widget.set_volume(50)
         assert widget.toggle_mute() is False
         assert widget.toggle_fullscreen() is False

@@ -1462,6 +1462,19 @@ def test_clear_history_asks_first_and_defaults_to_cancel(zap_window, monkeypatch
     assert window.left_panel.recent_list.channel_model.rowCount() == remaining
 
 
+def test_clear_history_forgets_the_previous_channel_and_zapping(zap_window, monkeypatch):
+    window = zap_window
+    view = window.left_panel.channel_list
+    _actions(_row_menu(view, 0))["Play"].trigger()
+    window._step_channel(1)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
+
+    window._clear_history()
+
+    assert window._previous_channel is None
+    assert window._zap_key is None
+
+
 def test_result_count_and_clear_filters(zap_window):
     window = zap_window
     panel = window.left_panel
